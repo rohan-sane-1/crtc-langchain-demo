@@ -37,8 +37,9 @@ class Settings(BaseSettings):
     crtc_read_timeout_s: float = Field(default=60.0, gt=0)
     crtc_max_redirects: int = Field(default=3, ge=0, le=10)
     crtc_max_retries: int = Field(default=3, ge=0, le=6)
-    crtc_min_request_interval_s: float = Field(default=1.0, ge=0)
-    crtc_user_agent: str = "crtc-copilot/0.1 (personal research tool; polite client; 1 req/s)"
+    # Slowed from 1.0 to 5.0 after Cloudflare errors; one request per interval across all callers.
+    crtc_min_request_interval_s: float = Field(default=5.0, ge=0)
+    crtc_user_agent: str = "crtc-copilot/0.1 (personal research tool; polite client; 1 req/5s)"
 
     # Knowledge-base sync (Phase 3)
     data_dir: Path = BACKEND_DIR / "data"  # git-ignored; originals live in data_dir/originals
@@ -56,7 +57,7 @@ class Settings(BaseSettings):
     kb_embed_batch_size: int = Field(default=32, ge=1)
     kb_sync_rate_limit: int = Field(default=6, ge=1)  # POST /cases/{id}/sync per user per window
     kb_sync_rate_window_s: float = Field(default=600.0, gt=0)
-    kb_max_concurrent_syncs: int = Field(default=2, ge=1)
+    kb_max_concurrent_syncs: int = Field(default=1, ge=1)
 
     # Agent / chat (Phase 4)
     app_version: str = "0.1.0"

@@ -382,6 +382,10 @@ _locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
     weakref.WeakKeyDictionary()
 )
 _last_refresh: RefreshResult | None = None
+# After a failed list refresh (Cloudflare 403, 429, outage) don't ask the CRTC again for a while:
+# otherwise every GET /cases (each debounced keystroke) would re-hit a site that just refused us.
+REFRESH_FAILURE_COOLDOWN = timedelta(minutes=5)
+_last_failure: tuple[datetime, str] | None = None
 _default_client: CrtcClient | None = None
 
 
@@ -421,13 +425,21 @@ async def refresh_cases(
         await session.rollback()  # end the implicit read transaction; upsert opens its own
         if not force and last is not None and now - last < ttl:
             return RefreshResult(fetched=False, last_listed_at=last)
+        global _last_refresh, _last_failure
+        if not force and _last_failure is not None:
+            failed_at, failed_error = _last_failure
+            if timedelta(0) <= now - failed_at < REFRESH_FAILURE_COOLDOWN:
+                return RefreshResult(
+                    fetched=False, stale=True, error=failed_error, last_listed_at=last
+                )
         try:
             parsed = await fetch_case_list(client or get_default_client())
             upserted = await upsert_cases(session, parsed.records, now)
         except (CrtcClientError, CrtcParseError) as e:
             log.error("CRTC list refresh failed: %s", e)
+            _last_failure = (now, str(e))
             return RefreshResult(fetched=False, stale=True, error=str(e), last_listed_at=last)
-        global _last_refresh
+        _last_failure = None
         _last_refresh = RefreshResult(
             fetched=True,
             total_raw=parsed.total_raw,

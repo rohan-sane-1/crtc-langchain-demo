@@ -18,6 +18,14 @@ export class ApiError extends Error {
   }
 }
 
+/** The session expired (or was revoked) while a page was open: go back to sign-in instead of
+ * leaving every panel showing "Not authenticated". Calls to /auth/* handle their own 401s. */
+export function redirectIfSignedOut(status: number, path: string): void {
+  if (status === 401 && !path.startsWith("/auth/") && typeof window !== "undefined") {
+    window.location.replace("/login");
+  }
+}
+
 /** Fetch against the backend with the HttpOnly session cookie attached. */
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`${API_URL}${path}`, {
@@ -26,6 +34,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers: { "Content-Type": "application/json", ...init.headers },
   });
   if (!res.ok) {
+    redirectIfSignedOut(res.status, path);
     const detail = await res.json().then((j) => j.detail).catch(() => res.statusText);
     throw new ApiError(res.status, typeof detail === "string" ? detail : res.statusText);
   }
@@ -38,6 +47,7 @@ export async function uploadFile<T>(path: string, file: File): Promise<T> {
   body.append("file", file);
   const res = await fetch(`${API_URL}${path}`, { method: "POST", body, credentials: "include" });
   if (!res.ok) {
+    redirectIfSignedOut(res.status, path);
     const detail = await res.json().then((j) => j.detail).catch(() => res.statusText);
     throw new ApiError(res.status, typeof detail === "string" ? detail : res.statusText);
   }

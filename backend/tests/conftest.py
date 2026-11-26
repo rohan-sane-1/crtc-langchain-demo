@@ -23,6 +23,16 @@ FIXTURES = Path(__file__).parent / "fixtures"
 LIST_URL = "https://applications.crtc.gc.ca/portail-portal/eng/listes-lists/18/data"
 
 
+@pytest.fixture(autouse=True)
+def _reset_list_refresh_cooldown():
+    """The list-refresh failure cooldown is module state; never let it leak between tests."""
+    import app.crtc.cases as cases_mod
+
+    cases_mod._last_failure = None
+    yield
+    cases_mod._last_failure = None
+
+
 @pytest.fixture
 def sample_bytes() -> bytes:
     return (FIXTURES / "crtc_list_sample.json").read_bytes()

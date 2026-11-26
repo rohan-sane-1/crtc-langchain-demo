@@ -137,6 +137,21 @@ async def test_failed_refresh_serves_stale_data(db_session, list_client, make_cl
     assert await count(db_session) == 13  # old data untouched
 
 
+async def test_failed_refresh_is_not_retried_within_cooldown(db_session, list_client, make_client):
+    """QA: a refused list fetch must not be re-sent on every /cases request (Cloudflare/429)."""
+    await refresh_cases(db_session, list_client, now=T0)
+    broken = make_client(lambda r: httpx.Response(403), max_retries=0)
+    later = T0 + timedelta(hours=5)
+    first = await refresh_cases(db_session, broken, now=later)
+    assert first.stale and len(broken.seen) == 1
+    second = await refresh_cases(db_session, broken, now=later + timedelta(seconds=30))
+    assert second.stale and second.error == first.error
+    assert len(broken.seen) == 1  # no second request inside the cooldown
+    third = await refresh_cases(db_session, list_client, now=later + cases_mod.REFRESH_FAILURE_COOLDOWN)
+    assert third.fetched and not third.stale  # retried after the cooldown, and it recovers
+    assert await count(db_session) == 13
+
+
 async def test_garbage_response_does_not_touch_db(db_session, make_client):
     client = make_client(lambda r: httpx.Response(200, content=b'{"data": [1, 2, 3]}'))
     res = await refresh_cases(db_session, client, now=T0)

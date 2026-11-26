@@ -80,11 +80,13 @@ _MIME = {
 def detect_type(data: bytes) -> Detected:
     """Sniff `data`. For ZIP containers, DOCX is recognised by its mandatory parts."""
     head = data[:MAX_PROBE]
-    if b"%PDF-" in head[:1024]:  # the spec allows a little junk before the header
-        return Detected(PDF, _MIME[PDF])
+    # ZIP magic first: a ZIP whose first member is a stored (uncompressed) PDF contains "%PDF-"
+    # within its first 1 KB and must not be mistaken for a PDF.
     if head.startswith((b"PK\x03\x04", b"PK\x05\x06")):
         kind = DOCX if _is_docx(data) else ZIP
         return Detected(kind, _MIME[kind])
+    if b"%PDF-" in head[:1024]:  # the spec allows a little junk before the header
+        return Detected(PDF, _MIME[PDF])
     if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
         return Detected(OLE, _MIME[OLE])
     if head.startswith(b"{\\rtf"):

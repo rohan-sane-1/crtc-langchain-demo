@@ -1,8 +1,8 @@
 # Where a CRTC case's documents live, and which of them we can reach
 
 Findings from Phase 3 discovery (probed 2026-11-23). Every request used our one honest
-User-Agent (`crtc-copilot/0.1 (personal research tool; polite client; 1 req/s)`) at about
-1 request per second. Nothing here disguises the client, retries a refusal, or solves a challenge.
+User-Agent (`crtc-copilot/0.1 (personal research tool; polite client; 1 req/5s)`) at about
+1 request per 5 seconds (was 1/s before the Cloudflare errors). Nothing here disguises the client, retries a refusal, or solves a challenge.
 
 ## Summary
 
@@ -117,7 +117,7 @@ parser can't do wildcards) and is tested against these three real files.
 
 ## Rules the code follows
 
-* HTTPS only, host allowlist on every redirect hop, SSRF guard, streaming size cap, timeouts, about 1 request/second.
+* HTTPS only, host allowlist on every redirect hop, SSRF guard, streaming size cap, timeouts, about 1 request per 5 seconds.
 * robots.txt is checked before any request (cached per host); a disallowed path is never requested.
 * 401/403/451, 429 and Cloudflare challenges are recorded as `blocked` with a reason and **never retried**;
   one refusal stops further requests to that host for the rest of the run, and blocked documents are not
