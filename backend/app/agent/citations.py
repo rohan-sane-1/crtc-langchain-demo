@@ -29,12 +29,15 @@ def _citation(cid: str, h: Hit) -> dict[str, Any]:
     text = " ".join(h.text.split())
     return {
         "id": cid,
+        "document_id": h.document_id,
         "doc_title": h.doc_title,
         "filer": h.filer,
         "filed_date": h.filed_date,
         "para_start": h.para_start,
         "para_end": h.para_end,
         "page": h.page,
+        "page_end": h.page_end,
+        "cite": h.cite,
         "url": h.url,
         "snippet": text[:SNIPPET_CHARS] + ("…" if len(text) > SNIPPET_CHARS else ""),
     }

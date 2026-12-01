@@ -77,7 +77,10 @@ def test_malformed_pdf_is_a_clean_failure(tmp_path):
         assert e.value.code in ("malformed", "needs_ocr")
 
 
-def test_pdf_without_a_text_layer_needs_ocr(tmp_path):
+def test_pdf_without_a_text_layer_needs_ocr(tmp_path, monkeypatch):
+    from tests import fake_tools
+
+    fake_tools.set_tool_paths(monkeypatch, tesseract="")  # the answer depends on the tool being absent
     with pytest.raises(ParseFailed) as e:
         parse_file(write(tmp_path, "scan.pdf", make_blank_pdf(3)), "pdf")
     assert e.value.code == "needs_ocr"
@@ -186,3 +189,40 @@ def test_a_normal_parse_still_works_under_the_default_limit(tmp_path):
     # Guards against a limit so tight that pymupdf itself can't start.
     out = parse_file(write(tmp_path, "a.pdf", make_pdf(["1. an ordinary paragraph of text here", "2. a second paragraph of text", "3. third"])), "pdf")
     assert len(out.blocks) == 3
+
+
+def test_worker_result_validates_new_block_fields(tmp_path):
+    import json
+
+    def run(block):
+        out = {"ok": True, "pages": 1, "blocks": [{"text": "x", **block}]}
+        w = worker(tmp_path, "import sys\nsys.stdout.write(" + repr(json.dumps(out)) + ")\n")
+        return parse_file(write(tmp_path, "a.pdf", b"%PDF-"), "pdf", worker=w)
+
+    good = run({"page": 2, "page_end": 3, "y0": 0.1, "y1": 0.9, "sheet": "Rates", "row": 12,
+                "slide": False, "source": "ocr", "ocr_confidence": 87.5})
+    b = good.blocks[0]
+    assert (b.page_end, b.y0, b.y1, b.sheet, b.row, b.source, b.ocr_confidence) == (
+        3, 0.1, 0.9, "Rates", 12, "ocr", 87.5)
+    plain = run({})  # old-style worker output still parses, with defaults
+    assert plain.blocks[0].source == "text" and plain.blocks[0].y0 is None
+    assert (plain.ocr_pages, plain.pages_needing_ocr, plain.ocr_confidence, plain.notes) == (0, 0, None, [])
+
+    for bad in (
+        {"y0": -0.1}, {"y1": 1.5}, {"sheet": "s" * 201}, {"row": 10**7 + 1}, {"row": 0},
+        {"source": "magic"}, {"ocr_confidence": 100.5}, {"ocr_confidence": -1}, {"page_end": 0},
+    ):
+        with pytest.raises(ParseFailed) as e:
+            run(bad)
+        assert e.value.code == "malformed", bad
+
+    meta = {"ok": True, "pages": 1, "ocr_pages": 2, "pages_needing_ocr": 1, "ocr_confidence": 71.0,
+            "notes": ["rows_capped: 5 of 9 rows indexed"], "blocks": []}
+    w = worker(tmp_path, "import sys\nsys.stdout.write(" + repr(json.dumps(meta)) + ")\n")
+    doc = parse_file(write(tmp_path, "b.pdf", b"%PDF-"), "pdf", worker=w)
+    assert (doc.ocr_pages, doc.pages_needing_ocr, doc.ocr_confidence) == (2, 1, 71.0)
+    assert doc.notes == ["rows_capped: 5 of 9 rows indexed"]
+    bad_meta = {**meta, "ocr_confidence": 101}
+    w = worker(tmp_path, "import sys\nsys.stdout.write(" + repr(json.dumps(bad_meta)) + ")\n")
+    with pytest.raises(ParseFailed):
+        parse_file(write(tmp_path, "c.pdf", b"%PDF-"), "pdf", worker=w)

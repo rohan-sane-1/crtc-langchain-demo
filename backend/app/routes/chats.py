@@ -1,14 +1,16 @@
+import re
 import uuid
 from datetime import datetime
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import current_user
 from app.db import get_session
-from app.models import Case, Chat, User
+from app.models import Case, Chat, ChatMessage, User
 
 router = APIRouter(prefix="/chats", tags=["chats"])
 
@@ -35,6 +37,76 @@ async def list_chats(
         select(Chat).where(Chat.user_id == user.id).order_by(Chat.updated_at.desc())
     )
     return list(result)
+
+
+class ChatSearchHit(ChatOut):
+    match: Literal["title", "message"]
+    snippet: str | None = None
+
+
+SNIPPET_CHARS = 140
+_MARKUP_RE = re.compile(r"\[c?\d+\]|[*_`#>]+")  # citation markers and markdown syntax
+
+
+def _like_escape(q: str) -> str:
+    return q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def snippet(text: str, q: str, width: int = SNIPPET_CHARS) -> str:
+    """About `width` characters of plain text around the first match of `q`."""
+    clean = " ".join(_MARKUP_RE.sub("", text).split())
+    at = clean.lower().find(q.lower())
+    if at < 0:
+        return clean[:width] + ("…" if len(clean) > width else "")
+    start = max(0, at - (width - len(q)) // 2)
+    end = min(len(clean), start + width)
+    start = max(0, end - width)
+    return ("…" if start > 0 else "") + clean[start:end].strip() + ("…" if end < len(clean) else "")
+
+
+@router.get("/search", response_model=list[ChatSearchHit])
+async def search_chats(
+    q: str = Query(..., min_length=2, max_length=200),
+    limit: int = Query(20, ge=1, le=50),
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> list[ChatSearchHit]:
+    """The user's chats whose title or messages contain `q` (case-insensitive). Title matches
+    first, then the most recently active; each message match carries a short snippet."""
+    q = " ".join(q.split())
+    if len(q) < 2:
+        return []
+    pattern = f"%{_like_escape(q)}%"
+    title_hits = list(
+        await session.scalars(
+            select(Chat)
+            .where(Chat.user_id == user.id, Chat.title.ilike(pattern, escape="\\"))
+            .order_by(Chat.updated_at.desc())
+            .limit(limit)
+        )
+    )
+    seen = {c.id for c in title_hits}
+    hits = [ChatSearchHit(**ChatOut.model_validate(c).model_dump(), match="title") for c in title_hits]
+    if len(hits) < limit:
+        rows = (
+            await session.execute(
+                select(Chat, ChatMessage.content)
+                .join(ChatMessage, ChatMessage.chat_id == Chat.id)
+                .where(Chat.user_id == user.id, ChatMessage.content.ilike(pattern, escape="\\"))
+                .order_by(Chat.updated_at.desc(), ChatMessage.created_at.asc())
+                .limit(500)
+            )
+        ).all()
+        for chat, content in rows:
+            if chat.id in seen:
+                continue
+            seen.add(chat.id)
+            hits.append(
+                ChatSearchHit(**ChatOut.model_validate(chat).model_dump(), match="message", snippet=snippet(content, q))
+            )
+            if len(hits) >= limit:
+                break
+    return hits
 
 
 @router.post("", response_model=ChatOut, status_code=status.HTTP_201_CREATED)

@@ -11,6 +11,7 @@ distance (the HNSW index's operator class) is the right metric.
 """
 
 import asyncio
+import threading
 from typing import Protocol
 
 from app.config import get_settings
@@ -23,6 +24,9 @@ class Embedder(Protocol):
     model_name: str
 
     async def embed_passages(self, texts: list[str]) -> list[list[float]]: ...
+
+    async def warmup(self) -> None:
+        await asyncio.to_thread(self.ensure_loaded)
 
     async def embed_query(self, text: str) -> list[float]: ...
 
@@ -37,6 +41,7 @@ class SentenceTransformerEmbedder:
         self._batch = s.kb_embed_batch_size
         self._model = None
         self._lock = asyncio.Lock()
+        self._load_lock = threading.Lock()  # encode runs in worker threads: load exactly once
 
     def _load(self):
         from sentence_transformers import SentenceTransformer
@@ -50,9 +55,15 @@ class SentenceTransformerEmbedder:
             )
         return model
 
-    def _encode(self, texts: list[str]) -> list[list[float]]:
+    def ensure_loaded(self) -> None:
+        """Load the model if needed (blocking; call via a thread). Safe to call concurrently."""
         if self._model is None:
-            self._model = self._load()
+            with self._load_lock:
+                if self._model is None:
+                    self._model = self._load()
+
+    def _encode(self, texts: list[str]) -> list[list[float]]:
+        self.ensure_loaded()
         vecs = self._model.encode(
             texts, batch_size=self._batch, normalize_embeddings=True, show_progress_bar=False
         )
@@ -61,8 +72,16 @@ class SentenceTransformerEmbedder:
     async def embed_passages(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        async with self._lock:  # one torch call at a time; keeps CPU/RAM bounded
-            return await asyncio.to_thread(self._encode, texts)
+        # One torch call at a time (bounded CPU/RAM), but the lock is released between batches
+        # so a chat's embed_query is never stuck behind a whole document's worth of passages.
+        out: list[list[float]] = []
+        for i in range(0, len(texts), self._batch):
+            async with self._lock:
+                out.extend(await asyncio.to_thread(self._encode, texts[i : i + self._batch]))
+        return out
+
+    async def warmup(self) -> None:
+        await asyncio.to_thread(self.ensure_loaded)
 
     async def embed_query(self, text: str) -> list[float]:
         async with self._lock:

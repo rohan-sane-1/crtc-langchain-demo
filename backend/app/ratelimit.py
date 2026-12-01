@@ -18,16 +18,22 @@ class SlidingWindowLimiter:
         self._clock = clock
         self._hits: dict[str, deque[float]] = defaultdict(deque)
 
-    def hit(self, key: str) -> float | None:
-        """Record an attempt. Returns None if allowed, else seconds until the next slot."""
+    def peek(self, key: str) -> float | None:
+        """Like ``hit`` but records nothing: None if a slot is free, else seconds until one is."""
         now = self._clock()
         q = self._hits[key]
         while q and now - q[0] >= self.window_s:
             q.popleft()
         if len(q) >= self.limit:
             return max(0.0, self.window_s - (now - q[0]))
-        q.append(now)
         return None
+
+    def hit(self, key: str) -> float | None:
+        """Record an attempt. Returns None if allowed, else seconds until the next slot."""
+        wait = self.peek(key)
+        if wait is None:
+            self._hits[key].append(self._clock())
+        return wait
 
     def reset(self) -> None:
         self._hits.clear()
