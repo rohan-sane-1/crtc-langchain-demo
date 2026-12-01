@@ -62,7 +62,7 @@ def coverage_line(cov: dict, sync: dict | None = None) -> str:
 
     parts = []
     for n, label in (
-        (blocked, "blocked by the CRTC site"),
+        (blocked, "on the CRTC site only (public there, not downloadable by tools)"),
         (failed, "failed"),
         (skipped, "skipped"),
         (pending, "waiting to be processed"),
@@ -75,7 +75,7 @@ def coverage_line(cov: dict, sync: dict | None = None) -> str:
     if searchable == 0:
         tail = (
             " Documents exist but none are searchable yet: say so, do not say the proceeding has no "
-            "documents, and point to the \"Get the missing documents\" step in the Documents panel."
+            "documents, and point to the \"On the CRTC site\" list in the Documents panel."
         )
     elif cov.get("complete"):
         tail = " The knowledge base is complete."

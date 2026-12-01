@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { AppShell } from "@/components/AppShell";
+import { ChatSearchField, ChatSearchResults, useChatSearch, useSearchIds } from "@/components/ChatSearch";
 import { Alert } from "@/components/ui/Alert";
 import { buttonClass } from "@/components/ui/Button";
 import { fmtDateTime, fullDateTime } from "@/components/ui/format";
@@ -14,9 +15,14 @@ export default function HomePage() {
   const user = useRequireUser();
   const [chats, setChats] = useState<Chat[] | null>(null);
   const [failed, setFailed] = useState(false);
+  const search = useChatSearch();
+  const resultsId = useSearchIds();
 
   useEffect(() => {
-    if (user) api<Chat[]>("/chats").then(setChats).catch(() => setFailed(true));
+    if (user)
+      api<Chat[]>("/chats")
+        .then(setChats)
+        .catch(() => setFailed(true));
   }, [user]);
 
   const loading = chats === null && !failed;
@@ -48,6 +54,11 @@ export default function HomePage() {
               </div>
             ))}
           </div>
+        ) : hasChats && search.active ? (
+          <>
+            <ChatSearchField search={search} resultsId={resultsId} className="mb-4" shortcut />
+            <ChatSearchResults search={search} id={resultsId} />
+          </>
         ) : chats && chats.length === 0 ? (
           <div className="mx-auto mt-16 max-w-[480px]">
             <p className="text-meta text-ink-3">No chats yet.</p>
@@ -63,21 +74,24 @@ export default function HomePage() {
             </div>
           </div>
         ) : (
-          <ul className="rounded-md border border-line bg-canvas">
-            {chats?.map((c) => (
-              <li key={c.id} className="border-b border-line last:border-0">
-                <Link
-                  href={`/chat/${c.id}`}
-                  className="flex h-14 items-center justify-between gap-4 px-4 transition-colors duration-120 ease-standard hover:bg-hover"
-                >
-                  <span className="truncate text-ui font-medium text-ink">{c.title}</span>
-                  <span className="shrink-0 text-meta tabular-nums text-ink-3" title={fullDateTime(c.updated_at)}>
-                    {fmtDateTime(c.updated_at)}
-                  </span>
-                </Link>
-              </li>
-            ))}
-          </ul>
+          <>
+            <ChatSearchField search={search} resultsId={resultsId} className="mb-4" shortcut />
+            <ul className="rounded-md border border-line bg-canvas">
+              {chats?.map((c) => (
+                <li key={c.id} className="border-b border-line last:border-0">
+                  <Link
+                    href={`/chat/${c.id}`}
+                    className="flex h-14 items-center justify-between gap-4 px-4 transition-colors duration-120 ease-standard hover:bg-hover"
+                  >
+                    <span className="truncate text-ui font-medium text-ink">{c.title}</span>
+                    <span className="shrink-0 text-meta tabular-nums text-ink-3" title={fullDateTime(c.updated_at)}>
+                      {fmtDateTime(c.updated_at)}
+                    </span>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </>
         )}
       </div>
     </AppShell>

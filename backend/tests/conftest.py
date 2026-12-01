@@ -9,6 +9,9 @@ os.environ.setdefault("CRTC_MIN_REQUEST_INTERVAL_S", "0")
 os.environ.setdefault("LANGSMITH_TRACING", "false")  # never post traces from tests
 os.environ.setdefault("EMBEDDING_DIM", "384")
 os.environ.setdefault("KB_EMBED_WARMUP", "false")  # tests never load torch
+# Tests start from "robots.txt obeyed everywhere" whatever backend/.env says (decision 006 sets
+# it there); a test that needs an exception sets it itself.
+os.environ["KB_ROBOTS_EXCEPTIONS"] = ""
 
 import json
 import uuid

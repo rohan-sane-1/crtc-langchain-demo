@@ -20,6 +20,11 @@ Inputs: Step 0 audit (in the conversation), the handoff spec `IMPLEMENTATION_SPE
    postback replay. Spec Parts A–B are not ported; our JSON listing already enumerates every filing.
    Blocked documents stay `blocked` with a reason and are counted in the report. Paths to them:
    manual upload (built) or written CRTC permission (`KB_ROBOTS_EXCEPTIONS`).
+   *Amended 2026-12-01: the CRTC-permission path is not pursued (no contact with the CRTC in this
+   project). Blocked documents are shown as "On the CRTC site" with a link, not as errors; adding a
+   copy by hand stays optional. `KB_ROBOTS_EXCEPTIONS` stays empty.*
+   *Superseded for `/DocWebBroker/` on 2026-12-01 by [decision 006](006-fetch-docwebbroker.md): the
+   filings' files are fetched despite robots.txt. Cloudflare is still never bypassed.*
 2. **Document identity is per case**: unique `(case_id, source_url)`, not `source_url`.
 3. **ZIP handling** gets spec Part C behaviour: duplicate names kept apart, nested ZIPs expanded
    (max depth 3), an unsafe member no longer aborts the rest silently, `expected_members` recorded

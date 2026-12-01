@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type Chat, type User } from "@/lib/api";
+import { ChatSearchField, ChatSearchResults, useChatSearch, useSearchIds } from "@/components/ChatSearch";
 import { BrandLogo } from "@/components/ui/BrandLogo";
 import { Button, IconButton, buttonClass } from "@/components/ui/Button";
 import { FileIcon, LogOutIcon, MenuIcon, PlusIcon, SearchIcon } from "@/components/ui/icons";
@@ -36,6 +37,10 @@ export function AppShell({
   const menuBtn = useRef<HTMLButtonElement>(null);
   const railRef = useRef<HTMLElement>(null);
   const wasOpen = useRef(false);
+  const search = useChatSearch();
+  const resultsId = useSearchIds();
+  // The "Your chats" page has its own search; the sidebar one would duplicate it there.
+  const sidebarSearch = pathname !== "/";
 
   // Sidebar recent chats: only after the user is known; refetch on route change.
   useEffect(() => {
@@ -76,7 +81,12 @@ export function AppShell({
 
   const navItems = [
     { href: "/", label: "Chats", active: pathname === "/", icon: <FileIcon /> },
-    { href: "/cases", label: "Proceedings", active: pathname.startsWith("/cases"), icon: <SearchIcon /> },
+    {
+      href: "/cases",
+      label: "Proceedings",
+      active: pathname.startsWith("/cases"),
+      icon: <SearchIcon />,
+    },
   ];
 
   return (
@@ -93,12 +103,7 @@ export function AppShell({
       </a>
 
       <header className="flex items-center gap-3 border-b border-line bg-canvas px-2 lg:hidden">
-        <IconButton
-          ref={menuBtn}
-          aria-label="Open navigation"
-          aria-expanded={navOpen}
-          onClick={() => setNavOpen(true)}
-        >
+        <IconButton ref={menuBtn} aria-label="Open navigation" aria-expanded={navOpen} onClick={() => setNavOpen(true)}>
           <MenuIcon size={20} />
         </IconButton>
         <BrandLogo className="h-5" />
@@ -120,7 +125,9 @@ export function AppShell({
       >
         <Link href="/" className="flex h-14 shrink-0 items-center gap-3 px-4">
           <BrandLogo className="h-5" />
-          <span className="border-l border-line pl-3 text-meta font-semibold leading-4 text-ink">Proceeding Copilot</span>
+          <span className="border-l border-line pl-3 text-meta font-semibold leading-4 text-ink">
+            Proceeding Copilot
+          </span>
         </Link>
 
         <div className="px-4 pb-3">
@@ -150,32 +157,49 @@ export function AppShell({
         </nav>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-2">
-          <h2 className="px-3 pb-1 pt-4 text-caption font-medium text-ink-2">Recent</h2>
-          {recent === null ? (
-            <div className="space-y-2 px-3 pt-1">
-              {[0, 1, 2, 3].map((i) => (
-                <Skeleton key={i} className="h-4 w-full" />
-              ))}
-            </div>
+          {sidebarSearch ? (
+            <ChatSearchField search={search} resultsId={resultsId} className="mx-1 mt-4" shortcut />
+          ) : null}
+          {sidebarSearch && search.active ? (
+            <>
+              <h2 className="px-3 pb-1 pt-4 text-caption font-medium text-ink-2">Search results</h2>
+              <ChatSearchResults
+                search={search}
+                id={resultsId}
+                dense
+                activeId={pathname.startsWith("/chat/") ? pathname.slice(6) : undefined}
+              />
+            </>
           ) : (
-            <ul className="space-y-0.5">
-              {recent.map((c) => {
-                const active = pathname === `/chat/${c.id}`;
-                return (
-                  <li key={c.id}>
-                    <Link
-                      href={`/chat/${c.id}`}
-                      title={c.title}
-                      aria-current={active ? "page" : undefined}
-                      className={`${rowBase} ${active ? rowActive : rowIdle}`}
-                    >
-                      {active ? <ActiveBar /> : null}
-                      <span className="truncate">{c.title}</span>
-                    </Link>
-                  </li>
-                );
-              })}
-            </ul>
+            <>
+              <h2 className="px-3 pb-1 pt-4 text-caption font-medium text-ink-2">Recent</h2>
+              {recent === null ? (
+                <div className="space-y-2 px-3 pt-1">
+                  {[0, 1, 2, 3].map((i) => (
+                    <Skeleton key={i} className="h-4 w-full" />
+                  ))}
+                </div>
+              ) : (
+                <ul className="space-y-0.5">
+                  {recent.map((c) => {
+                    const active = pathname === `/chat/${c.id}`;
+                    return (
+                      <li key={c.id}>
+                        <Link
+                          href={`/chat/${c.id}`}
+                          title={c.title}
+                          aria-current={active ? "page" : undefined}
+                          className={`${rowBase} ${active ? rowActive : rowIdle}`}
+                        >
+                          {active ? <ActiveBar /> : null}
+                          <span className="truncate">{c.title}</span>
+                        </Link>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </>
           )}
         </div>
 
@@ -205,7 +229,11 @@ export function AppShell({
         </div>
       </aside>
 
-      <main id="main" tabIndex={-1} className={`relative min-w-0 scroll-pt-14 overflow-y-auto outline-none ${mainClassName}`}>
+      <main
+        id="main"
+        tabIndex={-1}
+        className={`relative min-w-0 scroll-pt-14 overflow-y-auto outline-none ${mainClassName}`}
+      >
         {children}
       </main>
 

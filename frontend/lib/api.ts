@@ -8,6 +8,8 @@ export type Chat = {
   created_at: string;
   updated_at: string;
 };
+/** A chat found by GET /chats/search: its title matched, or one of its messages (with a snippet). */
+export type ChatSearchHit = Chat & { match: "title" | "message"; snippet: string | null };
 
 export class ApiError extends Error {
   constructor(
@@ -42,9 +44,10 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 /** Multipart upload (the browser sets the Content-Type boundary itself). */
-export async function uploadFile<T>(path: string, file: File): Promise<T> {
+export async function uploadFile<T>(path: string, file: File, fields: Record<string, string> = {}): Promise<T> {
   const body = new FormData();
   body.append("file", file);
+  for (const [k, v] of Object.entries(fields)) body.append(k, v);
   const res = await fetch(`${API_URL}${path}`, { method: "POST", body, credentials: "include" });
   if (!res.ok) {
     redirectIfSignedOut(res.status, path);
@@ -99,6 +102,7 @@ export type CasesResponse = {
 // ---- Knowledge-base sync (Phase 3) ----------------------------------------------------
 
 export type DocItem = {
+  id: string;
   title: string | null;
   filer: string | null;
   url: string | null;
@@ -147,6 +151,10 @@ export type SyncStatus = {
     embedded?: number;
     matched?: number;
     added?: number;
+    /** Files whose exact bytes were already searchable on this case (nothing was added). */
+    already?: string[];
+    /** Earlier uploads moved onto the missing document they are, or removed as duplicates. */
+    relinked?: number;
     error?: string;
     rejected?: { name: string; status: string; reason: string | null }[];
   } | null;

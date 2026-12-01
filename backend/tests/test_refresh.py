@@ -1,6 +1,7 @@
 """Scheduled refresh: scope, exit codes, the job lock, and the counts-only alert."""
 
 import json
+from itertools import pairwise
 
 import httpx
 import pytest
@@ -286,3 +287,111 @@ async def test_no_webhook_means_no_post(monkeypatch):
         transport=httpx.MockTransport(lambda r: calls.append(r) or httpx.Response(200)),
     )
     assert ok is False and calls == []
+
+
+async def test_written_permission_makes_the_next_refresh_fetch_every_blocked_filing(
+    kb_db, make_deps, make_cases, site, monkeypatch
+):
+    """The switch the CRTC's written OK turns on: KB_ROBOTS_EXCEPTIONS. With nothing else changed
+    (same record, synced moments ago), the next scheduled refresh downloads and indexes the
+    filings robots.txt used to forbid, still one request at a time at the polite interval."""
+    from tests.fakes import filing_row
+
+    zip_url = f"{APPS}/TransferToWeb/2026/2026-1_Procedural%20requests.zip"
+    await make_cases(
+        {"2026-1": ("open", True), "2026-2": ("open", False)},
+        links=[{"url": zip_url, "text": "Procedural requests"}],
+    )
+    async with kb_db.maker() as s, s.begin():
+        await s.execute(update(Case).values(record_fingerprint=None))
+        await s.execute(
+            update(Case).where(Case.notice_number == "2026-2")
+            .values(document_links=[{"url": zip_url.replace("2026-1", "2026-2"), "text": "Z"}])
+        )
+    site.add_json(
+        f"{LISTING}?f=2026-1&g=num",
+        filings_payload([filing_row("Doe, Jane", docs=[(501, "Intervention.pdf", "9 KB"), (502, "Reply.pdf", "9 KB")])]),
+    )
+    site.add_json(f"{LISTING}?f=2026-2&g=num", filings_payload([]))
+    site.add_zip(zip_url, make_zip({"DM#1 - alpha.pdf": pdf("alpha")}))
+    site.add_zip(zip_url.replace("2026-1", "2026-2"), make_zip({"DM#9 - other.pdf": pdf("other")}))
+    for dmid in (501, 502):
+        site.add(f"{APPS}/DocWebBroker/OpenDocument.aspx?DMID={dmid}", pdf(f"filing {dmid}"),
+                 headers={"content-type": "application/pdf"})
+
+    await refresh.refresh_all_cases("all", make_deps(parse=fast_parse))
+    async with kb_db.maker() as s:
+        blocked = list(await s.scalars(select(Document).where(Document.status == "blocked")))
+    assert {d.error.split(":")[0] for d in blocked} == {"robots_disallowed"} and len(blocked) == 2
+    assert site.requests(contains="DocWebBroker") == []  # never asked without permission
+
+    ids = await refresh._case_ids("all", make_deps(), only_blocked=True)
+    assert await notices(kb_db, ids) == ["2026-1"]  # the catch-up only touches cases with gaps
+
+    monkeypatch.setattr(get_settings(), "kb_robots_exceptions", "applications.crtc.gc.ca/DocWebBroker/")
+    deps = make_deps(parse=fast_parse, client_kw={"min_interval_s": 5.0})  # the real polite rate
+    res = await refresh.refresh_all_cases("all", deps, only_blocked=True)
+    assert res["cases"] == 1 and res["refreshed"] == 1 and res["details"][0]["newly_embedded"] == 2
+    async with kb_db.maker() as s:
+        assert list(await s.scalars(select(Document).where(Document.status == "blocked"))) == []
+    assert len(site.requests("GET", "DocWebBroker")) == 2
+    waits = deps.client.slept
+    assert waits and all(b - a == pytest.approx(5.0, abs=0.5) for a, b in pairwise(waits))
+
+
+async def test_a_filing_on_several_cases_is_downloaded_once(
+    kb_db, make_deps, make_cases, site, monkeypatch
+):
+    """A filing listed on two cases' records is requested from the CRTC once; the second case
+    indexes the stored copy (decision 006: shared URLs are common, up to 57 cases each)."""
+    from tests.fakes import filing_row
+
+    monkeypatch.setattr(get_settings(), "kb_robots_exceptions", "applications.crtc.gc.ca/DocWebBroker/")
+    await make_cases({"2026-1": ("open", True), "2026-2": ("open", True)})
+    async with kb_db.maker() as s, s.begin():
+        await s.execute(update(Case).values(record_fingerprint=None))
+    for notice in ("2026-1", "2026-2"):
+        site.add_json(
+            f"{LISTING}?f={notice}&g=num",
+            filings_payload([filing_row("Doe, Jane", docs=[(501, "Shared.pdf", "9 KB")])]),
+        )
+    url = f"{APPS}/DocWebBroker/OpenDocument.aspx?DMID=501"
+    site.add(url, pdf("shared filing"), headers={"content-type": "application/pdf"})
+
+    deps = make_deps(parse=fast_parse)
+    res = await refresh.refresh_all_cases("all", deps)
+    assert res["refreshed"] == 2
+    assert len(site.requests("GET", "DocWebBroker")) == 1
+    async with kb_db.maker() as s:
+        docs = list(await s.scalars(select(Document).where(Document.source_url == url)))
+    assert len(docs) == 2 and {d.status for d in docs} == {"embedded"}
+    assert docs[0].sha256 == docs[1].sha256
+
+
+async def test_a_shared_copy_missing_from_the_store_is_downloaded_again(
+    kb_db, make_deps, make_cases, site, monkeypatch
+):
+    from tests.fakes import filing_row
+
+    monkeypatch.setattr(get_settings(), "kb_robots_exceptions", "applications.crtc.gc.ca/DocWebBroker/")
+    await make_cases({"2026-1": ("open", True)})
+    async with kb_db.maker() as s, s.begin():
+        await s.execute(update(Case).values(record_fingerprint=None))
+    payload = filings_payload([filing_row("Doe, Jane", docs=[(501, "Shared.pdf", "9 KB")])])
+    site.add_json(f"{LISTING}?f=2026-1&g=num", payload)
+    url = f"{APPS}/DocWebBroker/OpenDocument.aspx?DMID=501"
+    site.add(url, pdf("shared filing"), headers={"content-type": "application/pdf"})
+    deps = make_deps(parse=fast_parse)
+    await refresh.refresh_all_cases("all", deps)
+    async with kb_db.maker() as s:
+        sha = (await s.scalars(select(Document.sha256).where(Document.source_url == url))).one()
+    deps.store.path_for(sha).unlink()  # the original was cleaned up or lost
+
+    site.add_json(f"{LISTING}?f=2026-2&g=num", payload)
+    async with kb_db.maker() as s, s.begin():
+        s.add(Case(notice_number="2026-2", title="Case 2026-2", status="open", document_links=LINKS))
+    await refresh.refresh_all_cases("all", make_deps(parse=fast_parse))
+    assert len(site.requests("GET", "DocWebBroker")) == 2
+    async with kb_db.maker() as s:
+        statuses = list(await s.scalars(select(Document.status).where(Document.source_url == url)))
+    assert sorted(statuses) == ["embedded", "embedded"]

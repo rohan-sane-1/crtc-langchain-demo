@@ -61,8 +61,15 @@ function model(
     case "download":
       return {
         rule: "warning",
-        segs: ["Answers can see ", { fig: `${fmt(st.searchable)} of ${fmt(st.record)}` }, " documents", { more: record }, "."],
-        action: { label: "Get the missing documents", run: () => onGetMissing(getBtn()), staysWhileBusy: true },
+        segs: [
+          "Answers can see ",
+          { fig: `${fmt(st.searchable)} of ${fmt(st.record)}` },
+          " documents",
+          { more: record },
+          ".",
+          { more: " The rest are on the CRTC site." },
+        ],
+        action: { label: "Add them to search", run: () => onGetMissing(getBtn()), staysWhileBusy: true },
       };
     case "unreadable":
       return {

@@ -9,6 +9,7 @@ import { ExternalLinkIcon, XIcon } from "@/components/ui/icons";
 import { Skeleton } from "@/components/ui/Skeleton";
 import type { CaseSummary } from "@/lib/api";
 import { coverageState } from "@/lib/coverage-state";
+import { droppedFiles } from "@/lib/dropped-files";
 import { safeHref } from "@/lib/safe-url";
 import type { CaseSync } from "@/lib/use-case-sync";
 
@@ -88,7 +89,9 @@ export function DocumentsPanel({
     e.preventDefault();
     depth.current = 0;
     setDragging(false);
-    if (!locked) void sync.upload(Array.from(e.dataTransfer.files));
+    if (locked) return;
+    const files = droppedFiles(e.dataTransfer); // read now: the drop data is gone after this handler
+    void files.then((list) => (list.length ? sync.upload(list) : undefined));
   }
 
   return (
@@ -120,7 +123,15 @@ export function DocumentsPanel({
       </div>
 
       {showGet && theCase ? (
-        <section className={SECTION}>
+        <section
+          className={`${SECTION} border-l-4 ${
+            st.download + st.unreadable > 0
+              ? "border-warning bg-warning-bg"
+              : !st.adding && sync.uploadSummary
+                ? "border-success bg-success-bg"
+                : "border-transparent"
+          }`}
+        >
           <GetMissingDocs sync={sync} st={st} caseId={theCase.id} notice={theCase.notice_number} locked={locked} />
         </section>
       ) : null}
@@ -160,7 +171,12 @@ export function DocumentsPanel({
         Thread id: <span className="select-all tabular-nums">{chatId}</span>
       </p>
 
-      <DropOverlay visible={dragging} locked={locked} adding={st.adding} notice={theCase?.notice_number ?? "this case"} />
+      <DropOverlay
+        visible={dragging}
+        locked={locked}
+        adding={st.adding}
+        notice={theCase?.notice_number ?? "this case"}
+      />
     </aside>
   );
 }

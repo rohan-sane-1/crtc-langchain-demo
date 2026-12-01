@@ -115,9 +115,11 @@ class Settings(ToolSettings):
     crtc_read_timeout_s: float = Field(default=60.0, gt=0)
     crtc_max_redirects: int = Field(default=3, ge=0, le=10)
     crtc_max_retries: int = Field(default=3, ge=0, le=6)
-    # Slowed from 1.0 to 5.0 after Cloudflare errors; one request per interval across all callers.
-    crtc_min_request_interval_s: float = Field(default=5.0, ge=0)
-    crtc_user_agent: str = "crtc-copilot/0.1 (personal research tool; polite client; 1 req/5s)"
+    # One request per interval across all callers. Slowed from 1.0 to 5.0 after Cloudflare errors;
+    # 2.0 since 2026-12-01 (decision 006) to speed up DocWebBroker downloads. If 403/429s return,
+    # go back to 5.0. The User-Agent below states the rate: keep the two in step.
+    crtc_min_request_interval_s: float = Field(default=2.0, ge=0)
+    crtc_user_agent: str = "crtc-copilot/0.1 (personal research tool; polite client; 1 req/2s)"
 
     # Knowledge-base sync (Phase 3)
     data_dir: Path = BACKEND_DIR / "data"  # git-ignored; originals live in data_dir/originals
@@ -132,8 +134,9 @@ class Settings(ToolSettings):
     crtc_record_cache_ttl_s: float = Field(default=300.0, ge=0)
     # Don't re-ask a host that blocked a document sooner than this (seconds).
     kb_blocked_retry_s: float = Field(default=24 * 3600.0, ge=0)
-    # Comma-separated "host/path-prefix" entries the CRTC has given us WRITTEN permission to fetch
-    # despite robots.txt (see docs/crtc-access-request.md). Empty = obey robots.txt everywhere.
+    # Comma-separated "host/path-prefix" entries a site owner has given WRITTEN permission to fetch
+    # despite robots.txt. Unused in this project (we don't contact the CRTC): keep it empty, which
+    # obeys robots.txt everywhere.
     # Only robots.txt is affected: Cloudflare challenges are never bypassed.
     kb_robots_exceptions: str = ""
     kb_embed_batch_size: int = Field(default=32, ge=1)

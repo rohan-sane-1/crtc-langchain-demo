@@ -79,6 +79,22 @@ def _under_prefix(target: str, exception: str) -> bool:
     return t[: len(e)] == e
 
 
+def _exception_for(parts, exceptions: tuple[str, ...]) -> str | None:
+    target = f"{(parts.hostname or '').lower()}{parts.path or '/'}".lower()
+    return next((e for e in exceptions if _under_prefix(target, e)), None)
+
+
+def configured_robots_exceptions() -> tuple[str, ...]:
+    """``KB_ROBOTS_EXCEPTIONS``: host/path prefixes the site owner permitted in writing."""
+    raw = get_settings().kb_robots_exceptions
+    return tuple(e.strip().lower() for e in raw.split(",") if e.strip())
+
+
+def robots_exception_for(url: str) -> str | None:
+    """The configured exception covering `url`, if any (same matching as the client uses)."""
+    return _exception_for(urlsplit(url), configured_robots_exceptions())
+
+
 class CrtcClientError(Exception):
     """Base class for all client failures."""
 
@@ -219,13 +235,10 @@ class CrtcClient:
         self._next_slot = 0.0
         self._robots: dict[str, tuple[RobotsRules, float]] = {}
         # Permission-based exceptions (empty unless the owner has the CRTC's written OK).
-        self._robots_exceptions = tuple(
-            e.strip().lower() for e in s.kb_robots_exceptions.split(",") if e.strip()
-        )
+        self._robots_exceptions = configured_robots_exceptions()
 
     def _robots_exception_for(self, parts) -> str | None:
-        target = f"{(parts.hostname or '').lower()}{parts.path or '/'}".lower()
-        return next((e for e in self._robots_exceptions if _under_prefix(target, e)), None)
+        return _exception_for(parts, self._robots_exceptions)
 
     @property
     def product_token(self) -> str:

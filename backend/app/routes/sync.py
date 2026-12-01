@@ -20,7 +20,7 @@ from typing import Any
 import tempfile
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from fastapi import status as http_status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,9 +30,9 @@ from app.config import get_settings
 from app.db import get_session
 from app.ingest import runner
 from app.ingest.check import check_case_missing_documents
-from app.ingest.pipeline import Deps, case_is_fresh, default_deps
+from app.ingest.pipeline import Deps, case_is_fresh, default_deps, permitted_by_exceptions
 from app.ingest.status import coverage, progress_registry
-from app.models import Case, Chat, Document, User
+from app.models import Case, Chat, Document, DocumentStatus, User
 from app.ratelimit import SlidingWindowLimiter
 
 router = APIRouter(prefix="/cases", tags=["sync"])
@@ -132,7 +132,7 @@ async def ensure_fresh(
         return _ensure_fresh_body("queued" if phase == "queued" else "running", cov)
 
     rows = list(await session.scalars(select(Document).where(Document.case_id == case_id)))
-    if case_is_fresh(case, rows, datetime.now(UTC)):
+    if case_is_fresh(case, rows, datetime.now(UTC), permitted_by_exceptions()):
         return _ensure_fresh_body("fresh", cov)
 
     s = get_settings()
@@ -154,13 +154,26 @@ async def ensure_fresh(
 async def upload_documents(
     case_id: uuid.UUID,
     file: UploadFile = File(...),
+    document_id: uuid.UUID | None = Form(None),
     _user: User = Depends(rate_limited),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """The user downloaded the proceeding's ZIP (or a single file) from the CRTC site in their
     own browser and uploads it here. Streamed to a temp file under the size cap, then ingested
-    in the background; progress and the per-file result come from GET /sync-status."""
+    in the background; progress and the per-file result come from GET /sync-status.
+
+    ``document_id``: the missing document this one file is (the user chose it), so the file fills
+    that row instead of being matched by name."""
     await _case_or_404(session, case_id)
+    if document_id is not None:
+        doc = await session.get(Document, document_id)
+        if (
+            doc is None
+            or doc.case_id != case_id
+            or doc.kind == "archive"
+            or doc.status not in (DocumentStatus.blocked, DocumentStatus.failed, DocumentStatus.pending)
+        ):
+            raise HTTPException(http_status.HTTP_400_BAD_REQUEST, "That document is not missing from this case")
     if progress_registry.running(case_id) or runner.is_running(case_id):
         raise HTTPException(http_status.HTTP_409_CONFLICT, "A sync or upload is already running for this case")
     limit = get_settings().kb_max_upload_bytes
@@ -183,7 +196,7 @@ async def upload_documents(
     except BaseException:
         path.unlink(missing_ok=True)
         raise
-    if not runner.start_background_upload(case_id, name, path, lambda: deps_factory()):
+    if not runner.start_background_upload(case_id, name, path, lambda: deps_factory(), document_id):
         path.unlink(missing_ok=True)
         raise HTTPException(http_status.HTTP_409_CONFLICT, "A sync or upload is already running for this case")
     return {"state": "queued", "started": True}

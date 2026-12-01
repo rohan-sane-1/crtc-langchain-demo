@@ -671,6 +671,37 @@ async def test_portal_upload_zip_fills_blocked_documents_and_adds_the_rest(kb_db
     assert (await docs_by_title(kb_db, case.id))["Something else"].status == DocumentStatus.embedded
 
 
+async def test_upload_never_guesses_between_documents_with_the_same_file_name(kb_db, make_deps, scenario, site):
+    """Two filers both called their file "Intervention.PDF". A saved "Intervention.PDF" could be
+    either, so it must not be credited to one of them; a name carrying the DMID is unambiguous."""
+    case = await scenario()
+    site.add_json(
+        LISTING_URL,
+        filings_payload(
+            [
+                filing_row("Doe, Jane", docs=[(5069822, "Intervention.PDF", "9 KB")]),
+                filing_row("Roe, Rick", docs=[(5069836, "Intervention.PDF", "9 KB")]),
+            ]
+        ),
+    )
+    deps = make_deps(parse=fast_parse)
+    await sync_case_knowledge_base(case.id, deps=deps)
+
+    out = await ingest_upload(case.id, "Intervention.PDF", numbered_pdf("which one"), deps=deps)
+    assert out["matched"] == 0 and out["added"] == 1  # searchable, but not pinned on a filer
+    async with kb_db.maker() as s:
+        filings = list(await s.scalars(select(Document).where(Document.kind == "filing")))
+    assert {d.status for d in filings} == {DocumentStatus.blocked}
+
+    out = await ingest_upload(case.id, "DM#5069836 - Intervention.PDF", numbered_pdf("roe"), deps=deps)
+    assert out["matched"] == 1
+    async with kb_db.maker() as s:
+        roe = (await s.scalars(select(Document).where(Document.source_url.endswith("DMID=5069836")))).one()
+        doe = (await s.scalars(select(Document).where(Document.source_url.endswith("DMID=5069822")))).one()
+    assert roe.status == DocumentStatus.embedded and roe.filer == "Roe, Rick"
+    assert doe.status == DocumentStatus.blocked
+
+
 async def test_portal_upload_rejects_unsafe_zip_and_busy_case(kb_db, make_deps, scenario):
     case = await scenario()
     deps = make_deps(parse=fast_parse)
@@ -1134,3 +1165,112 @@ async def test_pdf_with_unread_scans_and_almost_no_text_ends_with_the_ocr_reason
     f2.write_bytes(numbered_pdf("empty"))
     await ingest_local_file(case.id, f2, title="Empty", deps=make_deps(parse=plain_empty))
     assert (await docs_by_title(kb_db, case.id))["Empty"].error.startswith("empty")
+
+
+# ----------------------------------------------------------------------------- upload matching
+
+
+def saved_page(url: str, tag: str) -> bytes:
+    """A web page as a browser saves it (Ctrl+S): the source URL is written into the file."""
+    body = "".join(f"<p>{i}. The {tag} staff letter states point {i} about the tariff notice.</p>" for i in range(1, 7))
+    return (
+        f"<!DOCTYPE html>\n<!-- saved from url=({len(url):04d}){url} -->\n"
+        f"<html><head><title>Telecom - Staff Letter addressed to Someone | CRTC</title></head>"
+        f"<body>{body}</body></html>"
+    ).encode()
+
+
+async def test_saved_web_page_fills_its_blocked_document_whatever_its_file_name(kb_db, make_deps, scenario):
+    """The browser names a saved page after its <title>, not its URL. The "saved from url" line
+    inside the file still ties it to the blocked document, so the record does not grow."""
+    case = await scenario()
+    deps = make_deps(parse=fast_parse)
+    await sync_case_knowledge_base(case.id, deps=deps)
+    before = await coverage_for(kb_db, case.id)
+
+    # bare host vs www., a fragment, and the WET "wbdisable" switch must not matter
+    url = LETTER_URL.replace("https://crtc", "https://www.crtc") + "?wbdisable=true#wb-cont"
+    out = await ingest_upload(
+        case.id, "Telecom - Staff Letter addressed to Someone _ CRTC.html", saved_page(url, "letter"), deps=deps
+    )
+    assert out["matched"] == 1 and out["added"] == 0
+    after = await coverage_for(kb_db, case.id)
+    assert after["total_docs_on_record"] == before["total_docs_on_record"]
+    assert after["counts"]["blocked"] == before["counts"]["blocked"] - 1
+    assert after["embedded"] == before["embedded"] + 1
+    async with kb_db.maker() as s:
+        letter = (await s.scalars(select(Document).where(Document.source_url == LETTER_URL))).one()
+        assert letter.status == DocumentStatus.embedded
+        assert not list(await s.scalars(select(Document).where(Document.kind == "local_file")))
+
+
+async def test_url_stem_in_the_file_name_matches_its_document(kb_db, make_deps, scenario):
+    case = await scenario()
+    deps = make_deps(parse=fast_parse)
+    await sync_case_knowledge_base(case.id, deps=deps)
+    out = await ingest_upload(case.id, "lt261109a.pdf", numbered_pdf("letter"), deps=deps)
+    assert out["matched"] == 1
+
+
+async def test_upload_for_a_chosen_document_fills_exactly_that_row(kb_db, make_deps, scenario):
+    case = await scenario()
+    deps = make_deps(parse=fast_parse)
+    await sync_case_knowledge_base(case.id, deps=deps)
+    async with kb_db.maker() as s:
+        letter = (await s.scalars(select(Document).where(Document.source_url == LETTER_URL))).one()
+    out = await ingest_upload(
+        case.id, "whatever.pdf", numbered_pdf("chosen"), deps=deps, target_document_id=letter.id
+    )
+    assert out["matched"] == 1 and out["added"] == 0
+    async with kb_db.maker() as s:
+        assert (await s.get(Document, letter.id)).status == DocumentStatus.embedded
+    # an embedded (no longer missing) or unknown document is refused
+    with pytest.raises(ValueError, match="not one that is missing"):
+        await ingest_upload(case.id, "x.pdf", numbered_pdf("x"), deps=deps, target_document_id=letter.id)
+
+
+async def test_upload_of_an_already_searchable_file_adds_nothing(kb_db, make_deps, scenario):
+    case = await scenario()
+    deps = make_deps(parse=fast_parse)
+    await sync_case_knowledge_base(case.id, deps=deps)
+    before = await coverage_for(kb_db, case.id)
+    out = await ingest_upload(case.id, "DM#1 - alpha copy.pdf", ALPHA, deps=deps)  # same bytes as a ZIP member
+    assert out["already"] == ["DM#1 - alpha copy.pdf"] and out["added"] == 0 and out["rejected"] == []
+    after = await coverage_for(kb_db, case.id)
+    assert after["total_docs_on_record"] == before["total_docs_on_record"]
+
+
+async def test_reconcile_moves_an_earlier_upload_onto_its_document_and_drops_duplicates(kb_db, make_deps, scenario):
+    """Files added before the matcher knew better: one is the blocked letter, one duplicates a
+    ZIP member. Reconciling fixes both without re-embedding."""
+    case = await scenario()
+    deps = make_deps(parse=fast_parse)
+    await sync_case_knowledge_base(case.id, deps=deps)
+    before = await coverage_for(kb_db, case.id)
+
+    page = saved_page(LETTER_URL, "letter")
+    run = pipeline.Run(deps=deps, case_id=case.id, now=deps.clock(), progress=pipeline.Progress())
+    added = []
+    for title, data in (("Telecom - Staff Letter", page), ("alpha copy", ALPHA)):
+        sha = deps.store.save(data)
+        async with kb_db.maker() as s, s.begin():
+            d = Document(
+                case_id=case.id, source_url=f"local-file://{sha}{title}", title=title,
+                kind="local_file", status=DocumentStatus.pending,
+            )
+            s.add(d)
+        await pipeline._ingest_bytes(run, d, data, claimed=None)
+        added.append(d)
+    page_chunks = await chunk_ids(kb_db, added[0].id)
+    assert page_chunks
+
+    changed = await pipeline.reconcile_uploads(case.id, deps=deps)
+    assert changed == 2
+    after = await coverage_for(kb_db, case.id)
+    assert after["total_docs_on_record"] == before["total_docs_on_record"]
+    assert after["counts"]["blocked"] == before["counts"]["blocked"] - 1
+    async with kb_db.maker() as s:
+        letter = (await s.scalars(select(Document).where(Document.source_url == LETTER_URL))).one()
+        assert letter.status == DocumentStatus.embedded and letter.sha256
+        assert not list(await s.scalars(select(Document).where(Document.kind == "local_file")))
+    assert await chunk_ids(kb_db, letter.id) == page_chunks  # moved, not re-embedded

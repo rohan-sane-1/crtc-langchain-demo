@@ -220,6 +220,29 @@ async def test_upload_rejects_empty_files_and_unknown_cases(api):
     assert r.status_code == 404
 
 
+async def test_upload_for_a_chosen_document_must_name_a_missing_document_of_this_case(api):
+    url = f"/cases/{api.case.id}/upload"
+    pdf = make_pdf([f"{n}. Paragraph {n} of a chosen document." for n in range(1, 5)])
+    async with api.db.maker() as s, s.begin():
+        missing = Document(
+            case_id=api.case.id, source_url="https://crtc.gc.ca/eng/archive/2026/lt260001.htm",
+            title="Staff Letter", kind="letter", status=DocumentStatus.blocked, error="cloudflare_challenge",
+        )
+        s.add(missing)
+    for bad in (uuid.uuid4(), "not-a-uuid"):
+        r = await api.post(url, files={"file": ("a.pdf", pdf, "application/pdf")}, data={"document_id": str(bad)}, headers=ORIGIN)
+        assert r.status_code in (400, 422)
+    r = await api.post(
+        url, files={"file": ("Saved page.pdf", pdf, "application/pdf")}, data={"document_id": str(missing.id)}, headers=ORIGIN
+    )
+    assert r.status_code == 202
+    await drain()
+    st = (await api.get(f"/cases/{api.case.id}/sync-status")).json()
+    assert st["last_result"]["matched"] == 1
+    assert [d["title"] for d in st["coverage"]["embedded_docs"]] == ["Staff Letter"]
+    assert all("id" in d for d in st["coverage"]["embedded_docs"])
+
+
 # ----------------------------------------------------------------------------- ensure-fresh
 
 

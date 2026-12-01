@@ -1,8 +1,13 @@
-# Request to the CRTC for automated access (draft)
+# Request to the CRTC for automated access (draft, not used)
+
+> **Not part of this project.** Decided 2026-12-01: we are not contacting the CRTC. Nothing in the
+> app depends on this request: the app works fully without it, and blocked documents are shown as
+> "On the CRTC site" with a link. Kept for reference only.
 
 Send this to the CRTC web team (the contact on crtc.gc.ca, or the address in the site's
 "Contact us" page). Edit the bracketed parts first. Keep their reply: the app's
 `KB_ROBOTS_EXCEPTIONS` setting should only be filled in once you have it in writing.
+
 
 ---
 

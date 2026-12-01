@@ -20,6 +20,8 @@ Plan: `docs/engineering/ingestion-plan.md` (written by tech-lead).
 
 ### Decided
 - robots.txt and Cloudflare are respected. No crawler, no DocWebBroker downloads (owner's hard rule).
+  *Changed 2026-12-01 (decision 006): DocWebBroker files are fetched via `KB_ROBOTS_EXCEPTIONS`.
+  Cloudflare is still never bypassed; robots.txt is still obeyed everywhere else.*
 - Work happens in `backend/` on the existing stack: FastAPI, SQLAlchemy async + Postgres/pgvector,
   Alembic, local bge-small embeddings, sandboxed parser worker (`app/ingest/parse_worker.py`).
 - All fetching goes through `app/crtc/client.py`. Never weaken its robots/HTTPS/SSRF rules.

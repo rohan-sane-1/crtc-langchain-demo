@@ -84,12 +84,20 @@ def start_background_sync(
     return True
 
 
-async def _run_upload(case_id: uuid.UUID, filename: str, path: Path, factory: Callable[[], Deps]) -> None:
+async def _run_upload(
+    case_id: uuid.UUID,
+    filename: str,
+    path: Path,
+    factory: Callable[[], Deps],
+    document_id: uuid.UUID | None = None,
+) -> None:
     progress = progress_registry.get(case_id)
     try:
         async with semaphore():
             data = await asyncio.to_thread(path.read_bytes)
-            result = await ingest_upload(case_id, filename, data, deps=factory(), progress=progress)
+            result = await ingest_upload(
+                case_id, filename, data, deps=factory(), progress=progress, target_document_id=document_id
+            )
         progress.phase, progress.result = "done", result
     except Exception as e:
         log.exception("background upload failed (%s)", type(e).__name__)
@@ -101,7 +109,11 @@ async def _run_upload(case_id: uuid.UUID, filename: str, path: Path, factory: Ca
 
 
 def start_background_upload(
-    case_id: uuid.UUID, filename: str, path: Path, factory: Callable[[], Deps] | None = None
+    case_id: uuid.UUID,
+    filename: str,
+    path: Path,
+    factory: Callable[[], Deps] | None = None,
+    document_id: uuid.UUID | None = None,
 ) -> bool:
     """Ingest an uploaded file in the background unless a sync/upload is running for this case.
     True if started; the caller deletes ``path`` itself when this returns False."""
@@ -110,7 +122,7 @@ def start_background_upload(
     progress = progress_registry.get(case_id)
     progress.start()
     progress.phase = "queued"
-    task = asyncio.create_task(_run_upload(case_id, filename, path, factory or deps_factory))
+    task = asyncio.create_task(_run_upload(case_id, filename, path, factory or deps_factory, document_id))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
     return True

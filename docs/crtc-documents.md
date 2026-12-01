@@ -103,8 +103,10 @@ for the rest of the run (and for 24 hours afterwards).
 * **applications.crtc.gc.ca**: `Disallow: /DocWebBroker/`, `/ListeInterventionList/`, `/preweb/`,
   `/recherche-search/`, `/listes-lists/interventions/`, `/listes-lists/instances-publiques/`,
   `/listes-lists/public-proceedings/`, `/telecom-applications-report/`, ...
-  * `/DocWebBroker/` matches the real download URLs, so **every filing's file is off limits** and we
-    never request one. They are listed (title, filer, date) and shown as blocked.
+  * `/DocWebBroker/` matches the real download URLs, so **every filing's file is off limits** to a
+    client that obeys robots.txt. *Since 2026-12-01 ([decision 006](decisions/006-fetch-docwebbroker.md))
+    we fetch them anyway through `KB_ROBOTS_EXCEPTIONS=applications.crtc.gc.ca/DocWebBroker/`, with
+    the same honest client and rate limit. Without that setting they are listed and shown as blocked.*
   * **Judgement call, please confirm.** The listing rules (`/listes-lists/interventions/`,
     `/listes-lists/public-proceedings/`) do not carry the `/portail-portal/eng` prefix that the
     real URLs have. Under RFC 9309 a rule matches from the start of the path, so
@@ -123,7 +125,8 @@ parser can't do wildcards) and is tested against these three real files.
 
 ## Rules the code follows
 
-* HTTPS only, host allowlist on every redirect hop, SSRF guard, streaming size cap, timeouts, about 1 request per 5 seconds.
+* HTTPS only, host allowlist on every redirect hop, SSRF guard, streaming size cap, timeouts, about 1 request per 2 seconds (5 s until decision 006).
+* A file already downloaded and embedded for another case is reused from the originals store, not requested again.
 * robots.txt is checked before any request (cached per host); a disallowed path is never requested.
 * 401/403/451, 429 and Cloudflare challenges are recorded as `blocked` with a reason and **never retried**;
   one refusal stops further requests to that host for the rest of the run, and blocked documents are not
@@ -136,7 +139,8 @@ parser can't do wildcards) and is tested against these three real files.
    `uv run python -m app.cli ingest-file <notice> <file> --for-url "<document url from the Blocked list>"`.
    It goes through the same magic-byte check, sandboxed parser, chunking and embedding. For a notice or
    letter page, use "Save page as" (HTML) and ingest that.
-2. **Ask the CRTC (the route to fully automatic ingestion).** A request to their web team for permission or
+2. **Not pursued: ask the CRTC.** Decided 2026-12-01: this project does not contact the CRTC, so
+   blocked documents stay listed as "On the CRTC site" (with a link) and are not fetched. For reference only: a request to their web team for permission or
    a feed, or an exception for this client on the Cloudflare side, is the legitimate way to get automated
    access. The robots.txt rule on `/DocWebBroker/` and the managed challenge are both explicit signals that it
    is currently off limits. A ready-to-send request is in [crtc-access-request.md](crtc-access-request.md).

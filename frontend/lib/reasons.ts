@@ -1,9 +1,9 @@
 // What each machine-readable reason means for the person reading it.
 export const REASONS: Record<string, string> = {
   robots_disallowed:
-    "The site's robots.txt asks automated tools not to download this. It is listed here but its content is not searchable.",
+    "Public on the CRTC site, which asks tools like Copilot not to download it. Open it there, or add a copy to make it searchable.",
   cloudflare_challenge:
-    "The site's bot protection refused an automated request. It is not retried; the content is not searchable.",
+    "Public on the CRTC site, which only lets people (not tools) open it. Open it there, or add a copy to make it searchable.",
   http_403: "The server refused the request (HTTP 403).",
   http_401: "The server requires a login (HTTP 401).",
   rate_limited_429: "The server asked us to slow down (HTTP 429); it will be tried again later.",

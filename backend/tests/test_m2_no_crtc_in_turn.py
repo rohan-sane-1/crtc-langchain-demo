@@ -168,8 +168,8 @@ def test_line_says_no_documents_only_when_the_checked_record_is_empty():
 
 def test_line_when_everything_is_blocked_says_so_and_points_to_the_documents_panel():
     line = coverage_line(cov(1725, blocked=1700, pending=25, chunks=0))
-    assert "1,725 documents on record, 0 searchable" in line and "1,700 blocked by the CRTC site" in line
-    assert "Get the missing documents" in line and "Documents panel" in line
+    assert "1,725 documents on record, 0 searchable" in line and "1,700 on the CRTC site only" in line
+    assert "On the CRTC site" in line and "Documents panel" in line
     assert NONE_ON_RECORD not in line
 
 
@@ -179,7 +179,7 @@ def test_line_embedded_rows_without_chunks_do_not_count_as_searchable():
 
 def test_line_partial_and_syncing():
     line = coverage_line(cov(100, embedded=90, blocked=10, chunks=500), {"running": True, "done": 3, "total": 20})
-    assert "100 documents on record, 90 searchable (10 blocked" in line
+    assert "100 documents on record, 90 searchable (10 on the CRTC site only" in line
     assert "Coverage note" in line and "A sync is running (3/20 done)" in line
     assert NONE_ON_RECORD not in line
 

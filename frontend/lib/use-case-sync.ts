@@ -20,6 +20,10 @@ export type UploadSummary = {
   matched: number;
   added: number;
   delta: number;
+  /** Files that were already searchable, so nothing changed for them. */
+  already: string[];
+  /** Set when the user chose which missing document the file is. */
+  target: { id: string; title: string } | null;
   rejected: { name: string; status: string; reason: string | null }[];
   failedError: string | null;
   failedName: string | null;
@@ -28,7 +32,10 @@ export type UploadSummary = {
   refused: string[]; // names of files with a type Copilot cannot add
 };
 
-export type UploadProgress = { name: string; index: number; total: number };
+export type UploadProgress = { name: string; index: number; total: number; targetId: string | null };
+
+/** The missing document a single file is for, when the user chose it (no name matching). */
+export type UploadTarget = { id: string; title: string };
 
 const RATE_LIMITED = "You've synced or added files several times recently. Wait a few minutes, then try again.";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -129,8 +136,9 @@ export function useCaseSync(caseId: string | null | undefined) {
   /** One POST per file, one after another. The server ingests in the background, so wait for it
    * to go idle before sending the next. */
   const upload = useCallback(
-    async (list: File[]) => {
+    async (list: File[], target: UploadTarget | null = null) => {
       if (!caseId || list.length === 0 || uploadProgress) return;
+      if (target && list.length !== 1) return;
       const before = latest.current?.coverage.embedded ?? 0;
       const sum: UploadSummary = {
         files: 0,
@@ -138,6 +146,8 @@ export function useCaseSync(caseId: string | null | undefined) {
         matched: 0,
         added: 0,
         delta: 0,
+        already: [],
+        target,
         rejected: [],
         failedError: null,
         failedName: null,
@@ -155,8 +165,8 @@ export function useCaseSync(caseId: string | null | undefined) {
       let i = 0;
       try {
         for (; i < files.length; i++) {
-          setUploadProgress({ name: files[i].name, index: i + 1, total: files.length });
-          await uploadFile(`/cases/${caseId}/upload`, files[i]);
+          setUploadProgress({ name: files[i].name, index: i + 1, total: files.length, targetId: target?.id ?? null });
+          await uploadFile(`/cases/${caseId}/upload`, files[i], target ? { document_id: target.id } : {});
           let s = await refresh();
           for (let n = 0; n < 900 && (!s || RUNNING.has(s.state)); n++) {
             await sleep(1500);
@@ -174,6 +184,7 @@ export function useCaseSync(caseId: string | null | undefined) {
             sum.embedded += r.embedded ?? 0;
             sum.matched += r.matched ?? 0;
             sum.added += r.added ?? 0;
+            sum.already.push(...(r.already ?? []));
             sum.rejected.push(...(r.rejected ?? []));
           }
         }

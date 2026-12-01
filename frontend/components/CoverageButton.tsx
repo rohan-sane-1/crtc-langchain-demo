@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/Button";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { Spinner } from "@/components/ui/Spinner";
 import { coverageState, type CoverageState } from "@/lib/coverage-state";
-import type { CaseSync } from "@/lib/use-case-sync";
+import { fmt, type CaseSync } from "@/lib/use-case-sync";
 
 function word(st: CoverageState): { text: string; dot: string | null } {
   switch (st.kind) {
@@ -17,7 +17,8 @@ function word(st: CoverageState): { text: string; dot: string | null } {
     case "ensureError":
       return st.busy ? { text: "Syncing", dot: null } : { text: "Sync failed", dot: "bg-danger" };
     case "download":
-      return st.busy ? { text: "Syncing", dot: null } : { text: "Incomplete", dot: "bg-warning" };
+      // Not a fault: the rest is public on the CRTC site, which only lets people (not tools) open it.
+      return st.busy ? { text: "Syncing", dot: null } : { text: `${fmt(st.download)} missing`, dot: "bg-warning" };
     case "unreadable":
       return st.busy ? { text: "Syncing", dot: null } : { text: "Incomplete", dot: "bg-danger" };
     case "waiting":
@@ -64,7 +65,7 @@ export function CoverageButton({
       aria-expanded={expanded}
       onClick={(e) => onShow(e.currentTarget)}
     >
-      {w.dot ? <span aria-hidden="true" className={`size-1.5 rounded-full ${w.dot}`} /> : <Spinner />}
+      {w.dot ? <span aria-hidden="true" className={`size-2 rounded-full ${w.dot}`} /> : <Spinner />}
       {w.text}
     </Button>
   );

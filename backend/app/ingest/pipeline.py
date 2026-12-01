@@ -46,6 +46,8 @@ from app.crtc.client import (
     FetchBlocked,
     FetchFailed,
     ResponseTooLarge,
+    configured_robots_exceptions,
+    robots_exception_for,
 )
 from app.crtc.html import normalize_text
 from app.ingest import filetype, tools
@@ -312,6 +314,7 @@ class Run:
     reprocess: bool = False  # re-evaluate failed/skipped documents (the ingest rules changed)
     newly_embedded: int = 0
     unchanged: int = 0
+    reused_copies: int = 0  # files taken from another case's download instead of the CRTC
 
 
 def _s():
@@ -524,6 +527,37 @@ async def _ingest_bytes(
     run.newly_embedded += 1
 
 
+async def _copy_from_other_case(run: Run, doc: Document, signature: str | None) -> bytes | None:
+    """The same URL already downloaded and embedded for another case: its stored bytes, so the
+    CRTC is not asked for the file again. A document is stored per case and a filing can be on
+    many cases' records (decision 001: 814 shared URLs, up to 57 cases each).
+
+    Only an `embedded` copy counts: its bytes passed the type check and parsed. When the listing
+    gives a change signature, the copy must carry the same one."""
+    if doc.sha256:
+        return None  # this case already had a copy: a change or retry decides, not a neighbour
+    query = select(Document.sha256).where(
+        Document.source_url == doc.source_url,
+        Document.case_id != doc.case_id,
+        Document.status == DocumentStatus.embedded,
+        Document.sha256.is_not(None),
+    )
+    if signature:
+        query = query.where(Document.source_signature == signature)
+    async with run.deps.session_factory() as sess:
+        shas = (await sess.scalars(query.order_by(Document.fetched_at.desc().nulls_last()).limit(3))).all()
+    store = run.deps.store
+    sha = next((s for s in shas if s and store.has(s)), None)
+    if sha is None:
+        return None
+    data = store.read(sha)
+    if hashlib.sha256(data).hexdigest() != sha:
+        return None  # the stored file is damaged: download it instead
+    run.reused_copies += 1
+    log.info("reused stored copy of %s from another case", urlsplit(doc.source_url).path)
+    return data
+
+
 def _blocked_message(e: FetchBlocked) -> str:
     if e.reason == "robots_disallowed":
         rule = getattr(e, "rule", None)
@@ -591,6 +625,9 @@ async def _prepare_plain(run: Run, doc: Document) -> Job | None:
     ):
         stored = run.deps.store.read(doc.sha256)
         return lambda: _ingest_bytes(run, doc, stored, claimed=None)
+    shared = await _copy_from_other_case(run, doc, signature)
+    if shared is not None:
+        return lambda: _ingest_bytes(run, doc, shared, claimed=None, signature=signature)
     resp = await _download(run, doc)
     if resp is None:
         return None
@@ -992,10 +1029,23 @@ def _needs_work(
     return False
 
 
-def _fast_path_blocker(rows: list[Document], now: datetime) -> bool:
-    """True if some document needs network work, so 'up to date' must not be claimed."""
+def _fast_path_blocker(
+    rows: list[Document], now: datetime, permitted: Callable[[str], bool] | None = None
+) -> bool:
+    """True if some document needs network work, so 'up to date' must not be claimed.
+
+    `permitted(url)` says whether a robots.txt exception (the site owner's written permission,
+    ``KB_ROBOTS_EXCEPTIONS``) now covers a URL: a document blocked by robots.txt then needs a
+    download, even though the record itself has not changed."""
     s = _s()
     for r in rows:
+        if (
+            permitted
+            and r.status == DocumentStatus.blocked
+            and error_code(r.error) == "robots_disallowed"
+            and permitted(r.source_url)
+        ):
+            return True
         if r.status == DocumentStatus.pending:
             return True
         if r.status == DocumentStatus.failed and is_retryable(r.error):
@@ -1009,7 +1059,16 @@ def _fast_path_blocker(rows: list[Document], now: datetime) -> bool:
     return False
 
 
-def case_is_fresh(case: Case, rows: list[Document], now: datetime) -> bool:
+def permitted_by_exceptions() -> Callable[[str], bool] | None:
+    """URL -> covered by a configured robots.txt exception (None when none are configured)."""
+    if not configured_robots_exceptions():
+        return None
+    return lambda url: robots_exception_for(url) is not None
+
+
+def case_is_fresh(
+    case: Case, rows: list[Document], now: datetime, permitted: Callable[[str], bool] | None = None
+) -> bool:
     """True when nothing needs the network: the case was synced moments ago, under the current
     ingest rules, and no document is waiting for a (re)try. The one predicate behind both the
     sync's no-request shortcut and ``POST /cases/{id}/ensure-fresh``, so they cannot drift."""
@@ -1019,7 +1078,7 @@ def case_is_fresh(case: Case, rows: list[Document], now: datetime) -> bool:
         # An empty record is a valid, settled state: stale_rules above already demands that a
         # listing succeeded (that is what stores the fingerprint), so no rows is not "never synced".
         and (now - case.last_synced_at).total_seconds() < _s().kb_recheck_min_interval_s
-        and not _fast_path_blocker(rows, now)
+        and not _fast_path_blocker(rows, now, permitted)
     )
 
 
@@ -1183,6 +1242,10 @@ async def _sync_locked(
     now = deps.clock()
     started = time.monotonic()
     run = Run(deps=deps, case_id=case_id, now=now, progress=progress)
+    try:
+        await _reconcile_locked(run)  # files a user added that belong on a missing document
+    except Exception:
+        log.exception("reconciling uploaded files failed")
     async with deps.session_factory() as sess:
         case = await sess.get(Case, case_id)
         rows = list(await sess.scalars(select(Document).where(Document.case_id == case_id)))
@@ -1194,7 +1257,8 @@ async def _sync_locked(
     run.reprocess = reprocess or (stale_rules and bool(rows))
 
     # 1. Synced moments ago and nothing to retry: not even a listing request.
-    if not force and not run.reprocess and case_is_fresh(case, rows, now):
+    permitted = permitted_by_exceptions()
+    if not force and not run.reprocess and case_is_fresh(case, rows, now, permitted):
         return await _summary(deps, case_id, "up_to_date")
 
     # 2. List the public record.
@@ -1217,7 +1281,7 @@ async def _sync_locked(
         and listing.listing_ok
         and case.record_fingerprint == fp + suffix
         and rows
-        and not _fast_path_blocker(rows, now)
+        and not _fast_path_blocker(rows, now, permitted)
         # Self-heal: a row that vanished from our table (manual delete, partial restore) must be
         # re-created even though the live record itself did not change.
         and {d.url for d in listing.documents} <= {r.source_url for r in rows}
@@ -1243,6 +1307,7 @@ async def _sync_locked(
         case_id,
         status,
         newly_embedded=run.newly_embedded,
+        reused_copies=run.reused_copies,
         warnings=warnings,
         listing_complete=listing.listing_ok,
         elapsed_s=round(time.monotonic() - started, 2),
@@ -1333,9 +1398,70 @@ def _name_key(name: str) -> str:
     return "".join(ch for ch in _display_title(name).lower() if ch.isalnum())
 
 
-def _match_blocked(name: str, candidates: dict[uuid.UUID, Document]) -> Document | None:
-    """The still-unreadable document on this case that an uploaded file most likely is: its
-    DMID appears in the file name, or the file name and the document title are the same."""
+# Where a saved web page came from. Browsers write this into the file itself, so it survives the
+# file being renamed after the page title ("Telecom - Staff Letter addressed to ... _ CRTC.html").
+_SAVED_FROM_RE = re.compile(rb"<!--\s*saved from url=\(\d+\)\s*([^\s>]+?)\s*-->", re.IGNORECASE)
+_MHTML_LOCATION_RE = re.compile(rb"^Snapshot-Content-Location:\s*(\S+)", re.IGNORECASE | re.MULTILINE)
+_TAG_RE = re.compile(rb"<(?:link|meta)\b[^>]*>", re.IGNORECASE)
+_CANONICAL_RE = re.compile(rb"""\brel\s*=\s*["']?canonical\b""", re.IGNORECASE)
+_OG_URL_RE = re.compile(rb"""\bproperty\s*=\s*["']?og:url\b""", re.IGNORECASE)
+_URL_ATTR_RE = re.compile(rb"""\b(?:href|content)\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_HINT_PROBE = 64 * 1024  # these markers sit at the very top of a saved page
+
+
+def _source_url_hints(content: bytes) -> list[str]:
+    """URLs a saved web page says it was saved from, most reliable first. Empty for anything else."""
+    head = content[:_HINT_PROBE]
+    if filetype.detect_type(content).type not in (filetype.HTML, filetype.TEXT):
+        return []
+    found: list[bytes] = []
+    found += _SAVED_FROM_RE.findall(head)
+    found += _MHTML_LOCATION_RE.findall(head)
+    for tag in _TAG_RE.findall(head):
+        if _CANONICAL_RE.search(tag) or _OG_URL_RE.search(tag):
+            m = _URL_ATTR_RE.search(tag)
+            if m:
+                found.append(m.group(1))
+    out: list[str] = []
+    for raw in found:
+        u = raw.decode("utf-8", "replace").strip()
+        if u.lower().startswith(("http://", "https://")) and u not in out:
+            out.append(u)
+    return out
+
+
+def _norm_url(url: str) -> str:
+    """Comparable form of a URL: no scheme, no "www.", no fragment, no WET "wbdisable" switch."""
+    p = urlsplit(url.strip())
+    host = (p.hostname or "").lower().removeprefix("www.")
+    path = unquote(p.path).rstrip("/").lower()
+    query = "&".join(
+        q for q in p.query.split("&") if q and not q.lower().startswith("wbdisable")
+    ).lower()
+    return f"{host}{path}" + (f"?{query}" if query else "")
+
+
+def _url_stem(url: str) -> str:
+    """Distinctive file stem of a document URL ("lt261126" from .../lt261126.htm), or ""."""
+    last = unquote(urlsplit(url).path).rstrip("/").rsplit("/", 1)[-1]
+    stem = _name_key(last)
+    # "index", "default", "notice": too generic to identify one document.
+    return stem if len(stem) >= 6 and any(c.isdigit() for c in stem) else ""
+
+
+def _match_blocked(
+    name: str,
+    candidates: dict[uuid.UUID, Document],
+    content: bytes | None = None,
+    *,
+    by_name: bool = True,
+) -> Document | None:
+    """The still-unreadable document on this case that an uploaded file is, or None when unsure.
+
+    In order: its DMID appears in the file name; the saved page names the document's URL inside
+    the file ("saved from url", canonical link); the URL's distinctive file stem is in the file
+    name; exactly one such document has the same file name (skipped when ``by_name`` is False:
+    "only one left with that name" is not evidence once the others have been filled)."""
     base = name.replace("\\", "/").rsplit("/", 1)[-1]
     key = _name_key(base)
     ids = set(re.findall(r"\d{5,}", base))
@@ -1343,12 +1469,30 @@ def _match_blocked(name: str, candidates: dict[uuid.UUID, Document]) -> Document
         m = _DMID_RE.search(doc.source_url)
         if m and m.group(1) in ids:
             return doc
-    if key:
+    if content is not None:
+        by_url: dict[str, list[Document]] = {}
         for doc in candidates.values():
-            title = doc.title or ""
-            # Titles are often "<kind>: <file name>"; either the whole title or its tail may match.
-            if key in (_name_key(title), _name_key(title.rsplit(": ", 1)[-1])):
-                return doc
+            by_url.setdefault(_norm_url(doc.source_url), []).append(doc)
+        for hint in _source_url_hints(content):
+            hit = by_url.get(_norm_url(hint), [])
+            if len(hit) == 1:
+                return hit[0]
+    if key:
+        by_stem = [d for d in candidates.values() if (st := _url_stem(d.source_url)) and st in key]
+        if len(by_stem) == 1:
+            return by_stem[0]
+    if key and by_name:
+        # Titles are often "<kind>: <file name>"; either the whole title or its tail may match.
+        same_name = [
+            doc
+            for doc in candidates.values()
+            if key in (_name_key(doc.title or ""), _name_key((doc.title or "").rsplit(": ", 1)[-1]))
+        ]
+        # Many filers name their file "Intervention.pdf": a name shared by several documents says
+        # nothing about WHICH one this is. Guessing would credit the text to the wrong filer (and
+        # cite it that way), so the file is added as its own document instead.
+        if len(same_name) == 1:
+            return same_name[0]
     return None
 
 
@@ -1359,14 +1503,17 @@ async def ingest_upload(
     *,
     deps: Deps | None = None,
     progress: Progress | None = None,
+    target_document_id: uuid.UUID | None = None,
 ) -> dict:
     """Ingest what a user downloaded from the CRTC site and uploaded through the portal: a ZIP of
     the proceeding's documents, or a single file. Every file goes through the same
     type-check -> parse -> chunk -> embed -> commit path as a download.
 
     A file that matches a document we could not fetch (blocked/failed/pending) fills that row,
-    so its citation keeps pointing at the original CRTC URL. Any other file is added to the case
-    as its own ``local_file`` document, so nothing is silently dropped."""
+    so its citation keeps pointing at the original CRTC URL. ``target_document_id`` says which
+    row a single file is (the user picked it), so nothing is guessed. A file whose bytes are
+    already searchable on this case is reported, not added twice. Any other file is added to the
+    case as its own ``local_file`` document, so nothing is silently dropped."""
     deps = deps or default_deps()
     s = _s()
     if len(data) > s.kb_max_upload_bytes:
@@ -1408,18 +1555,40 @@ async def ingest_upload(
                 )
             )
             candidates = {d.id: d for d in rows}
+            searchable_shas = set(
+                await sess.scalars(
+                    select(Document.sha256).where(
+                        Document.case_id == case_id,
+                        Document.status == DocumentStatus.embedded,
+                        Document.sha256.is_not(None),
+                    )
+                )
+            )
+        target: Document | None = None
+        if target_document_id is not None:
+            target = candidates.get(target_document_id)
+            if target is None:
+                raise ValueError("that document is not one that is missing from this case")
+            if zf:
+                raise ValueError("add a single file for one document, not a ZIP")
 
         progress.phase = "ingesting"
         progress.total = len(entries) if zf else 1
         progress.done = 0
 
         async def add_file(name: str, content: bytes) -> None:
-            doc = _match_blocked(name, candidates)
+            sha = hashlib.sha256(content).hexdigest()
+            doc = target or _match_blocked(name, candidates, content)
             matched = doc is not None
+            if doc is None and sha in searchable_shas:
+                results.append(
+                    {"name": name, "status": "already_searchable", "reason": None, "matched": False}
+                )
+                return
             if doc is not None:
                 candidates.pop(doc.id, None)
             else:
-                url = f"local-file://{hashlib.sha256(content).hexdigest()}"
+                url = f"local-file://{sha}"
                 async with deps.session_factory() as sess, sess.begin():
                     existing = await sess.scalar(
                         select(Document).where(Document.case_id == case_id, Document.source_url == url)
@@ -1437,6 +1606,8 @@ async def ingest_upload(
             )
             async with deps.session_factory() as sess:
                 final = await sess.get(Document, doc.id)
+            if final and final.status == DocumentStatus.embedded:
+                searchable_shas.add(sha)
             results.append(
                 {
                     "name": name,
@@ -1501,14 +1672,97 @@ async def ingest_upload(
                 zf.close()
         progress.current = None
         embedded = [r for r in results if r["status"] == "embedded"]
+        already = [r["name"] for r in results if r["status"] == "already_searchable"]
+        try:
+            # Files added earlier that the matcher can now place (or that duplicate a document).
+            relinked = await _reconcile_locked(run)
+        except Exception:
+            log.exception("reconciling uploaded files failed")
+            relinked = 0
         return {
             "status": "uploaded",
             "files": len(results),
             "embedded": len(embedded),
             "matched": sum(1 for r in embedded if r["matched"]),
             "added": sum(1 for r in embedded if not r["matched"]),
-            "rejected": [r for r in results if r["status"] != "embedded"],
+            "already": already,
+            "relinked": relinked,
+            "rejected": [r for r in results if r["status"] not in ("embedded", "already_searchable")],
             "newly_embedded": run.newly_embedded,
         }
+    finally:
+        await lock.release()
+
+
+# --------------------------------------------------------------------------- reconcile uploads
+
+_MOVED_FIELDS = (
+    "sha256", "mime", "detected_type", "bytes", "n_paragraphs", "n_segments", "numbering", "note",
+    "ocr_pages", "pages_needing_ocr", "ocr_confidence", "ingest_revision", "fetched_at",
+)
+
+
+async def _reconcile_locked(run: Run) -> int:
+    """Clean up files a user added that did not land on the document they are (call under the case
+    lock). A searchable ``local_file`` that the matcher now ties to a missing (blocked / failed /
+    pending) document moves onto that document: its chunks are re-pointed, not re-embedded, so the
+    record and the citations keep the CRTC URL. A ``local_file`` whose bytes duplicate another
+    searchable document is removed. Returns how many rows were moved or removed."""
+    deps, case_id = run.deps, run.case_id
+    async with deps.session_factory() as s:
+        rows = list(await s.scalars(select(Document).where(Document.case_id == case_id)))
+    locals_ = [d for d in rows if d.kind == "local_file" and d.status == DocumentStatus.embedded and d.sha256]
+    if not locals_:
+        return 0
+    candidates = {
+        d.id: d
+        for d in rows
+        if d.kind not in ("archive", "local_file")
+        and d.status in (DocumentStatus.blocked, DocumentStatus.failed, DocumentStatus.pending)
+    }
+    other_shas = {
+        d.sha256 for d in rows if d.kind != "local_file" and d.status == DocumentStatus.embedded and d.sha256
+    }
+    changed = 0
+    for lf in locals_:
+        if lf.sha256 in other_shas:
+            async with deps.session_factory() as s, s.begin():
+                await s.execute(delete(Document).where(Document.id == lf.id))  # chunks cascade
+            changed += 1
+            continue
+        if not candidates or not deps.store.has(lf.sha256):
+            continue
+        data = await asyncio.to_thread(deps.store.read, lf.sha256)
+        doc = _match_blocked(lf.title or "", candidates, data, by_name=False)
+        if doc is None:
+            continue
+        candidates.pop(doc.id, None)
+        async with deps.session_factory() as s, s.begin():
+            await s.execute(update(Chunk).where(Chunk.document_id == lf.id).values(document_id=doc.id))
+            await s.execute(
+                update(Document)
+                .where(Document.id == doc.id)
+                .values(
+                    status=DocumentStatus.embedded,
+                    error=None,
+                    attempted_at=run.now,
+                    **{f: getattr(lf, f) for f in _MOVED_FIELDS},
+                )
+            )
+            await s.execute(delete(Document).where(Document.id == lf.id))
+        other_shas.add(lf.sha256)
+        changed += 1
+    return changed
+
+
+async def reconcile_uploads(case_id: uuid.UUID, *, deps: Deps | None = None, wait_s: float = 30.0) -> int:
+    """`_reconcile_locked` for one case, taking the case lock (CLI and one-off repairs)."""
+    deps = deps or default_deps()
+    lock = CaseLock(deps.engine, case_id)
+    if not await lock.acquire(wait_s):
+        raise RuntimeError("a sync of this case is in progress; try again shortly")
+    try:
+        run = Run(deps=deps, case_id=case_id, now=deps.clock(), progress=Progress())
+        return await _reconcile_locked(run)
     finally:
         await lock.release()

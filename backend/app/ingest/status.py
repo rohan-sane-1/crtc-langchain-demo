@@ -45,6 +45,7 @@ def _counted(case_id: uuid.UUID):
 
 def _item(d: Document) -> dict[str, Any]:
     return {
+        "id": str(d.id),
         "title": d.title,
         "filer": d.filer,
         "url": d.source_url if d.source_url.startswith("https://") else None,

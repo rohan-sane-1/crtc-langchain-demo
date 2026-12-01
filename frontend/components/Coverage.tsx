@@ -1,9 +1,11 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { AddFileButton } from "@/components/AddFileButton";
+import { Badge, type Tone } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
 import { fmtDateTime, fullDateTime } from "@/components/ui/format";
-import { ChevronRightIcon, ExternalLinkIcon } from "@/components/ui/icons";
+import { CheckIcon, ChevronRightIcon, ExternalLinkIcon } from "@/components/ui/icons";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { Spinner } from "@/components/ui/Spinner";
 import type { DocItem } from "@/lib/api";
@@ -21,54 +23,75 @@ function DocList({
   total,
   items,
   showReason = true,
+  tone = "neutral",
+  add,
 }: {
   title: string;
   count?: number;
   total: number;
   items: DocItem[];
   showReason?: boolean;
+  tone?: Tone;
+  /** Offer "Add file" on each row (documents a person can download from the CRTC site). */
+  add?: { sync: CaseSync; disabled: boolean };
 }) {
   return (
     <details className="group border-t border-line">
       <summary className="grid h-10 cursor-pointer list-none grid-cols-[16px_1fr_auto] items-center gap-2 text-meta [&::-webkit-details-marker]:hidden">
         <ChevronRightIcon className="text-ink-3 transition-transform duration-150 ease-standard group-open:rotate-90" />
         <span className="font-medium text-ink">{title}</span>
-        {count !== undefined ? <span className="tabular-nums text-ink-2">{fmt(count)}</span> : <span />}
+        {count !== undefined ? (
+          tone === "neutral" ? (
+            <span className="tabular-nums text-ink-2">{fmt(count)}</span>
+          ) : (
+            <Badge tone={tone} className="tabular-nums">
+              {fmt(count)}
+            </Badge>
+          )
+        ) : (
+          <span />
+        )}
       </summary>
       <ul className="pb-2 pl-6">
         {items.map((d, i) => {
           const href = safeHref(d.url);
           return (
-            <li key={`${d.url}-${i}`} className="border-t border-line py-2 first:border-0">
-              {/* upstream text: rendered as plain text nodes only */}
-              <div className="text-meta text-ink">
-                {href ? (
-                  <a
-                    href={href}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 hover:underline"
-                  >
-                    {d.title ?? "Untitled"}
-                    <ExternalLinkIcon size={12} className="shrink-0 text-ink-3" />
-                  </a>
-                ) : (
-                  <span>{d.title ?? "Untitled"}</span>
-                )}
-                {d.filer ? <span className="text-ink-3"> · {d.filer}</span> : null}
-              </div>
-              {showReason || d.reason || d.note ? (
-                <div className="text-caption text-ink-3">
-                  {d.reason || !d.note ? (
-                    <>
-                      {REASONS[d.reason_code] ?? d.reason ?? "No reason recorded."}
-                      {d.reason ? <span className="text-ink-3"> ({d.reason})</span> : null}
-                    </>
+            <li
+              key={d.id ?? `${d.url}-${i}`}
+              className={`border-t border-line py-2 first:border-0 ${add ? "flex items-start gap-2" : ""}`}
+            >
+              <div className={add ? "min-w-0 flex-1" : ""}>
+                {/* upstream text: rendered as plain text nodes only */}
+                <div className="text-meta text-ink">
+                  {href ? (
+                    <a
+                      href={href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 hover:underline"
+                    >
+                      {d.title ?? "Untitled"}
+                      <ExternalLinkIcon size={12} className="shrink-0 text-ink-3" />
+                    </a>
                   ) : (
-                    d.note
+                    <span>{d.title ?? "Untitled"}</span>
                   )}
+                  {d.filer ? <span className="text-ink-3"> · {d.filer}</span> : null}
                 </div>
-              ) : null}
+                {showReason || d.reason || d.note ? (
+                  <div className="text-caption text-ink-3">
+                    {d.reason || !d.note ? (
+                      <>
+                        {REASONS[d.reason_code] ?? d.reason ?? "No reason recorded."}
+                        {d.reason ? <span className="text-ink-3"> ({d.reason})</span> : null}
+                      </>
+                    ) : (
+                      d.note
+                    )}
+                  </div>
+                ) : null}
+              </div>
+              {add ? <AddFileButton doc={d} sync={add.sync} disabled={add.disabled} /> : null}
             </li>
           );
         })}
@@ -83,7 +106,11 @@ function DocList({
 }
 
 const time24 = (iso: string) =>
-  new Date(iso).toLocaleTimeString("en-CA", { hour: "2-digit", minute: "2-digit", hour12: false });
+  new Date(iso).toLocaleTimeString("en-CA", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
 
 function MetaLine({ sync, st }: { sync: CaseSync; st: CoverageState }) {
   const [now, setNow] = useState(() => Date.now());
@@ -118,7 +145,13 @@ function MetaLine({ sync, st }: { sync: CaseSync; st: CoverageState }) {
           <span />
         )}
         {!st.busy && last ? (
-          <Button variant="ghost" size="sm" className="-mr-3" onClick={() => void sync.start()} disabled={sync.starting}>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="-mr-3"
+            onClick={() => void sync.start()}
+            disabled={sync.starting}
+          >
             Sync again
           </Button>
         ) : null}
@@ -176,21 +209,30 @@ export function Coverage({ sync, st, first }: { sync: CaseSync; st: CoverageStat
         <div className="mt-3 h-[3px] w-full bg-sunken" aria-hidden="true">
           <div
             className="h-full bg-ink transition-[width] duration-150 ease-standard"
-            style={{ width: `${Math.min(100, (st.ingest.done / st.ingest.total) * 100)}%` }}
+            style={{
+              width: `${Math.min(100, (st.ingest.done / st.ingest.total) * 100)}%`,
+            }}
           />
         </div>
       </>
     );
   } else if (f) {
+    const missing = Math.max(0, f.record - f.searchable);
     body = (
       <>
-        <p className={figureClass}>
+        <p className={`${figureClass} flex flex-wrap items-center gap-x-2`}>
           <span
             key={st.running ? "live" : `${f.searchable}/${f.record}`}
-            className="inline-block motion-safe:animate-fade-in"
+            className={`inline-flex items-center gap-1.5 motion-safe:animate-fade-in ${f.all ? "text-success" : ""}`}
           >
+            {f.all ? <CheckIcon size={20} className="shrink-0" /> : null}
             {f.all ? `All ${fmt(f.record)}` : `${fmt(f.searchable)} of ${fmt(f.record)}`}
           </span>
+          {!f.all && !st.running ? (
+            <Badge tone={st.unreadable > 0 ? "danger" : "warning"} dot className="font-sans">
+              Incomplete
+            </Badge>
+          ) : null}
           {plus > 0 ? (
             <span aria-hidden="true" className="ml-2 font-sans text-meta font-semibold text-success">
               +{fmt(plus)}
@@ -200,6 +242,27 @@ export function Coverage({ sync, st, first }: { sync: CaseSync; st: CoverageStat
         <p className="text-ui text-ink-2">
           {f.all ? "documents on the public record are searchable." : "documents are searchable."}
         </p>
+        <div
+          className="mt-3 flex h-1.5 w-full gap-0.5 overflow-hidden rounded-full"
+          role="img"
+          aria-label={`${fmt(f.searchable)} searchable, ${fmt(missing)} missing`}
+        >
+          <div
+            className="h-full rounded-full bg-success transition-[width] duration-150 ease-standard"
+            style={{
+              width: `${f.record ? (f.searchable / f.record) * 100 : 0}%`,
+            }}
+          />
+          {missing > 0 ? (
+            <div className={`h-full flex-1 rounded-full ${st.unreadable > 0 ? "bg-danger" : "bg-warning"}`} />
+          ) : null}
+        </div>
+        {missing > 0 && !st.running ? (
+          <p className="mt-2 text-caption text-warning">
+            {fmt(missing)} {missing === 1 ? "document isn’t" : "documents aren’t"} searchable yet, so answers can&apos;t
+            cite {missing === 1 ? "it" : "them"}.
+          </p>
+        ) : null}
       </>
     );
   } else if (c?.record_state === "empty") {
@@ -213,7 +276,13 @@ export function Coverage({ sync, st, first }: { sync: CaseSync; st: CoverageStat
       <>
         <p className="mt-2 text-ui text-ink-2">Not synced yet.</p>
         {st.kind === "never" && !st.busy ? (
-          <Button variant="secondary" size="sm" className="mt-3" onClick={() => void sync.start()} disabled={sync.starting}>
+          <Button
+            variant="secondary"
+            size="sm"
+            className="mt-3"
+            onClick={() => void sync.start()}
+            disabled={sync.starting}
+          >
             Sync now
           </Button>
         ) : null}
@@ -225,10 +294,34 @@ export function Coverage({ sync, st, first }: { sync: CaseSync; st: CoverageStat
 
   const rows = c
     ? [
-        { title: "Download needed", count: st.download, items: c.blocked },
-        { title: "Couldn't be read", count: st.unreadable, items: c.failed },
-        { title: "Waiting to sync", count: st.waiting, items: c.pending_docs },
-        { title: "Not supported", count: st.unsupported, items: st.skippedDocs },
+        {
+          title: "On the CRTC site",
+          count: st.download,
+          items: c.blocked,
+          tone: "warning" as Tone,
+          add: true,
+        },
+        {
+          title: "Couldn't be read",
+          count: st.unreadable,
+          items: c.failed,
+          tone: "danger" as Tone,
+          add: false,
+        },
+        {
+          title: "Waiting to sync",
+          count: st.waiting,
+          items: c.pending_docs,
+          tone: "neutral" as Tone,
+          add: false,
+        },
+        {
+          title: "Not supported",
+          count: st.unsupported,
+          items: st.skippedDocs,
+          tone: "neutral" as Tone,
+          add: false,
+        },
       ].filter((r) => r.count > 0)
     : [];
   const hasEmbedded = !!c && c.embedded_docs.length > 0;
@@ -242,7 +335,15 @@ export function Coverage({ sync, st, first }: { sync: CaseSync; st: CoverageStat
       {rows.length || hasEmbedded ? (
         <div className="mt-4">
           {rows.map((r) => (
-            <DocList key={r.title} title={r.title} count={r.count} total={r.count} items={r.items} />
+            <DocList
+              key={r.title}
+              title={r.title}
+              count={r.count}
+              total={r.count}
+              items={r.items}
+              tone={r.tone}
+              add={r.add ? { sync, disabled: st.busy } : undefined}
+            />
           ))}
           {hasEmbedded ? (
             <DocList

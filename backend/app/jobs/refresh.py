@@ -25,16 +25,21 @@ from app.ingest.pipeline import (
     default_deps,
     sync_case_knowledge_base,
 )
-from app.models import Case, Chat
+from app.models import Case, Chat, Document, DocumentStatus
 
 log = logging.getLogger(__name__)
 
 SCOPES = ("chatted", "active", "all")
 
 
-async def _case_ids(scope: str, deps: Deps, now: datetime | None = None) -> list[uuid.UUID]:
+async def _case_ids(
+    scope: str, deps: Deps, now: datetime | None = None, *, only_blocked: bool = False
+) -> list[uuid.UUID]:
     """Cases to refresh, open ones first. A closed case nobody has a chat on is skipped while its
-    last sync is newer than ``refresh_closed_recheck_s``: its record rarely changes."""
+    last sync is newer than ``refresh_closed_recheck_s``: its record rarely changes.
+
+    ``only_blocked``: just the cases that still have blocked documents, whatever their last sync
+    (a catch-up if access rules ever change; not needed in normal operation)."""
     q = select(Case.id).where(Case.has_documents)
     chatted = Case.id.in_(select(Chat.case_id).where(Chat.case_id.is_not(None)))
     is_open = func.lower(func.trim(Case.status)) == "open"  # same as crtc/cases.py::_normalize_status
@@ -44,11 +49,16 @@ async def _case_ids(scope: str, deps: Deps, now: datetime | None = None) -> list
         q = q.where(or_(chatted, is_open))
     elif scope != "all":
         raise ValueError(f"unknown scope {scope!r} (use one of {', '.join(SCOPES)})")
-    now = now or datetime.now(UTC)
-    recent = now - timedelta(seconds=get_settings().refresh_closed_recheck_s)
-    q = q.where(
-        or_(chatted, is_open, Case.last_synced_at.is_(None), Case.last_synced_at < recent)
-    )
+    if only_blocked:
+        q = q.where(
+            Case.id.in_(select(Document.case_id).where(Document.status == DocumentStatus.blocked))
+        )
+    else:
+        now = now or datetime.now(UTC)
+        recent = now - timedelta(seconds=get_settings().refresh_closed_recheck_s)
+        q = q.where(
+            or_(chatted, is_open, Case.last_synced_at.is_(None), Case.last_synced_at < recent)
+        )
     async with deps.session_factory() as s:
         return list(await s.scalars(q.order_by(case((is_open, 0), else_=1), Case.notice_number)))
 
@@ -61,7 +71,9 @@ def exit_code(summary: dict[str, Any]) -> int:
 
 
 @traceable(name="scheduled_kb_refresh", run_type="chain")
-async def refresh_all_cases(scope: str | None = None, deps: Deps | None = None) -> dict[str, Any]:
+async def refresh_all_cases(
+    scope: str | None = None, deps: Deps | None = None, *, only_blocked: bool = False
+) -> dict[str, Any]:
     scope = scope or get_settings().refresh_case_scope
     if scope not in SCOPES:
         raise ValueError(f"unknown scope {scope!r} (use one of {', '.join(SCOPES)})")
@@ -71,17 +83,17 @@ async def refresh_all_cases(scope: str | None = None, deps: Deps | None = None) 
         log.info("scheduled refresh skipped: another refresh is running")
         return {"status": "already_running", "scope": scope}
     try:
-        return await _refresh_locked(scope, deps)
+        return await _refresh_locked(scope, deps, only_blocked)
     finally:
         await lock.release()
 
 
-async def _refresh_locked(scope: str, deps: Deps) -> dict[str, Any]:
+async def _refresh_locked(scope: str, deps: Deps, only_blocked: bool = False) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "status": "done", "scope": scope, "cases": 0, "up_to_date": 0, "refreshed": 0,
         "busy": 0, "errors": 0, "listing_failures": 0, "details": [],
     }
-    for case_id in await _case_ids(scope, deps):
+    for case_id in await _case_ids(scope, deps, only_blocked=only_blocked):
         summary["cases"] += 1
         try:
             # The sync is its own difference check: one listing request, a HEAD per ZIP (a ZIP
