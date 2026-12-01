@@ -1,6 +1,6 @@
 """Read-only "what's missing from the knowledge base?" check.
 
-One listing request to the CRTC, no downloads, no database writes. Compare with
+At most one listing request to the CRTC (shared and cached, see ``crtc.record_cache``), no downloads, no database writes. Compare with
 ``pipeline.sync_case_knowledge_base``, which also mutates.
 """
 
@@ -12,7 +12,7 @@ from langsmith import traceable
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.crtc import records
+from app.crtc import record_cache, records
 from app.ingest.pipeline import CaseNotFound, Deps, default_deps, error_code, is_retryable
 from app.models import Case, Document, DocumentStatus
 
@@ -57,7 +57,7 @@ async def check_case_missing_documents(case_id: uuid.UUID, deps: Deps | None = N
     )
 
     try:
-        listing = await records.list_record_documents(case, deps.client, sign_archives=False)
+        listing = await record_cache.cached_listing(case, deps.client, sign_archives=False)
     except records.RecordListingError as e:
         return {
             "status": "listing_failed",
@@ -75,8 +75,9 @@ async def check_case_missing_documents(case_id: uuid.UUID, deps: Deps | None = N
     missing = [d for url, d in live.items() if url not in known]
     removed = 0
     if listing.listing_ok:
+        gone_kinds = ("archive",) if listing.suspect_empty_filings else ("filing", "archive")
         removed = sum(
-            1 for d in docs if d.kind in ("filing", "archive") and _base(d.source_url) not in live
+            1 for d in docs if d.kind in gone_kinds and _base(d.source_url) not in live
         )
     retryable = sum(1 for d in docs if _needs_retry(d, now))
 

@@ -21,6 +21,9 @@ _tasks: set[asyncio.Task] = set()
 _semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
     weakref.WeakKeyDictionary()
 )
+_auto_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def semaphore() -> asyncio.Semaphore:
@@ -28,6 +31,15 @@ def semaphore() -> asyncio.Semaphore:
     if loop not in _semaphores:
         _semaphores[loop] = asyncio.Semaphore(get_settings().kb_max_concurrent_syncs)
     return _semaphores[loop]
+
+
+def auto_semaphore() -> asyncio.Semaphore:
+    """Concurrency slot for automatic (unforced) syncs, separate from ``semaphore()`` so a
+    queue of auto checks cannot starve the manual "Re-check now" button."""
+    loop = asyncio.get_running_loop()
+    if loop not in _auto_semaphores:
+        _auto_semaphores[loop] = asyncio.Semaphore(get_settings().kb_max_concurrent_auto_syncs)
+    return _auto_semaphores[loop]
 
 
 def background_tasks() -> set[asyncio.Task]:
@@ -39,13 +51,18 @@ def is_running(case_id: uuid.UUID) -> bool:
     return p is not None and p.phase in ("queued", "listing", "ingesting")
 
 
-async def _run(case_id: uuid.UUID, factory: Callable[[], Deps]) -> None:
+async def _run(case_id: uuid.UUID, factory: Callable[[], Deps], force: bool = True) -> None:
     progress = progress_registry.get(case_id)
     try:
-        async with semaphore():
-            # "Check now": bypass the "synced moments ago" shortcut. The fingerprint diff still
-            # keeps an unchanged record down to a single listing request.
-            await sync_case_knowledge_base(case_id, deps=factory(), force=True)
+        async with semaphore() if force else auto_semaphore():
+            # force=True is "Check now": bypass the "synced moments ago" shortcut (the fingerprint
+            # diff still keeps an unchanged record down to a single listing request). Automatic
+            # runs (force=False) keep the shortcut and only process stale or missing documents.
+            result = await sync_case_knowledge_base(case_id, deps=factory(), force=force)
+        if result.get("status") == "in_progress" and progress.phase == "queued":
+            # Another process (cron, the agent tool) holds this case's lock and the pipeline
+            # never touched our progress: don't leave the case stuck "queued" for ever.
+            progress.phase, progress.finished_at = "idle", datetime.now(UTC)
     except Exception as e:
         log.exception("background sync failed (%s)", type(e).__name__)
         progress.phase, progress.error = "error", type(e).__name__
@@ -53,7 +70,7 @@ async def _run(case_id: uuid.UUID, factory: Callable[[], Deps]) -> None:
 
 
 def start_background_sync(
-    case_id: uuid.UUID, factory: Callable[[], Deps] | None = None
+    case_id: uuid.UUID, factory: Callable[[], Deps] | None = None, *, force: bool = True
 ) -> bool:
     """Start a sync task unless one is already running for this case. True if started."""
     if is_running(case_id):
@@ -61,7 +78,7 @@ def start_background_sync(
     progress = progress_registry.get(case_id)
     progress.start()
     progress.phase = "queued"
-    task = asyncio.create_task(_run(case_id, factory or deps_factory))
+    task = asyncio.create_task(_run(case_id, factory or deps_factory, force))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
     return True

@@ -2,14 +2,17 @@
 
 import { useEffect, useRef } from "react";
 import { buttonClass, Button } from "@/components/ui/Button";
-import { ExternalLinkIcon, XIcon } from "@/components/ui/icons";
-import type { Citation } from "@/lib/api";
+import { DownloadIcon, ExternalLinkIcon, XIcon } from "@/components/ui/icons";
+import { API_URL, type Citation } from "@/lib/api";
 import { safeHref } from "@/lib/safe-url";
 
 const FOCUSABLE = 'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export function CitationPanel({ citation, onClose }: { citation: Citation; onClose: () => void }) {
   const href = safeHref(citation.url);
+  const downloadHref = citation.document_id
+    ? `${API_URL}/documents/${encodeURIComponent(citation.document_id)}/download`
+    : null;
   const panel = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const opener = useRef<Element | null>(null);
@@ -88,8 +91,14 @@ export function CitationPanel({ citation, onClose }: { citation: Citation; onClo
             <dd className="text-ink">{citation.filed_date ?? "not recorded"}</dd>
             <dt className="text-ink-3">Location</dt>
             <dd className="text-ink">
-              {paras}
-              {citation.page ? ` · page ${citation.page}` : ""}
+              {citation.cite ? (
+                citation.cite
+              ) : (
+                <>
+                  {paras}
+                  {citation.page ? ` · page ${citation.page}` : ""}
+                </>
+              )}
             </dd>
           </dl>
           <div>
@@ -98,15 +107,24 @@ export function CitationPanel({ citation, onClose }: { citation: Citation; onClo
               {citation.snippet}
             </blockquote>
           </div>
-          <div>
+          <div className="flex flex-wrap gap-2">
+            {downloadHref ? (
+              // Same-site GET: the HttpOnly session cookie authenticates it; the server sends
+              // Content-Disposition: attachment, so the browser saves this exact file.
+              <a href={downloadHref} download className={buttonClass("secondary")}>
+                Download document
+                <DownloadIcon />
+              </a>
+            ) : null}
             {href ? (
-              <a href={href} target="_blank" rel="noopener noreferrer" className={buttonClass("secondary")}>
-                Open document
+              <a href={href} target="_blank" rel="noopener noreferrer" className={buttonClass("ghost")}>
+                View on CRTC
                 <ExternalLinkIcon />
               </a>
-            ) : (
+            ) : null}
+            {!downloadHref && !href ? (
               <p className="text-meta text-ink-3">No public link available for this document.</p>
-            )}
+            ) : null}
           </div>
         </div>
       </aside>

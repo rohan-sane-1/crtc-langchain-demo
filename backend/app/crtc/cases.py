@@ -8,16 +8,18 @@ import weakref
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, Literal
+from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 from sqlalchemy import Integer, case, cast, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import get_settings
-from app.crtc.client import CrtcClient, CrtcClientError
+from app.crtc.client import CrtcClient, CrtcClientError, UrlNotAllowed, check_url
 from app.crtc.html import Link, extract_links, html_to_text
+from app.crtc.records import classify_link, listing_key
 from app.models import Case
 
 log = logging.getLogger(__name__)
@@ -455,6 +457,52 @@ async def refresh_cases(
         return _last_refresh
 
 
+_bg_tasks: set[asyncio.Task] = set()  # strong refs: a running refresh must not be garbage-collected
+
+
+async def _refresh_in_own_session(maker: async_sessionmaker, client: CrtcClient | None) -> None:
+    try:
+        async with maker() as s:
+            await refresh_cases(s, client)
+    except Exception:  # never surfaces to a request; refresh_cases records the usual failures
+        log.exception("background CRTC list refresh failed")
+
+
+async def cached_or_refresh(
+    session: AsyncSession, client: CrtcClient | None = None, *, now: datetime | None = None
+) -> RefreshResult:
+    """Serve the case list from the database without waiting for the CRTC.
+
+    With cases already stored this returns at once; if the copy is older than the TTL, a refresh
+    starts in the background (its own session; concurrent callers share one fetch through
+    ``refresh_cases``'s lock). Only an empty database waits for the fetch, since there is nothing
+    to show yet. ``stale`` keeps its meaning: the last refresh attempt failed."""
+    ttl = timedelta(minutes=get_settings().crtc_list_ttl_minutes)
+    now = now or datetime.now(UTC)
+    last = await _last_listed(session)
+    await session.rollback()  # end the implicit read transaction before the caller's queries
+    if last is None:
+        return await refresh_cases(session, client, now=now)
+    if now - last >= ttl and not any(not t.done() for t in _bg_tasks):
+        maker = async_sessionmaker(session.bind, expire_on_commit=False)
+        task = asyncio.create_task(_refresh_in_own_session(maker, client))
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
+    failure = _last_failure
+    return RefreshResult(
+        fetched=False,
+        stale=failure is not None,
+        error=failure[1] if failure else None,
+        last_listed_at=last,
+    )
+
+
+async def wait_for_background_refresh() -> None:
+    """Tests and shutdown: wait for any background list refresh to finish."""
+    while pending := [t for t in _bg_tasks if not t.done()]:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
 # --------------------------------------------------------------------------- searching
 
 
@@ -710,6 +758,39 @@ async def suggest_applicants(session: AsyncSession, q: str, limit: int = 10) -> 
     return [{"value": v, "count": n} for v, n in (await session.execute(stmt)).all()]
 
 
+PORTAL_INTERVENTIONS_URL = (
+    "https://applications.crtc.gc.ca/portail-portal/eng/listes-lists/interventions/21"
+)
+
+
+def documents_page_url(c: Case) -> str:
+    """The CRTC portal page listing every filing for the case. Link only; never fetched."""
+    key = listing_key(c.notice_number, c.document_links)
+    return f"{PORTAL_INTERVENTIONS_URL}?f={quote(key, safe='-_.')}&dt=i"
+
+
+def related_zip_links(c: Case) -> list[dict[str, str]]:
+    """Stored TransferToWeb ZIP links (plus source_url if a ZIP), allowlisted, text sanitised."""
+    candidates: list[tuple[str, str]] = []
+    if c.source_url:
+        candidates.append((c.source_url, f"Notice {c.notice_number}"))
+    for link in c.document_links or []:
+        candidates.append((str(link.get("url", "")), str(link.get("text", ""))))
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for url, text in candidates:
+        if url in seen or classify_link(url, text) != "archive":
+            continue
+        try:
+            check_url(url)
+        except UrlNotAllowed:
+            continue
+        seen.add(url)
+        label = html_to_text(text, max_len=300) or urlsplit(url).path.rsplit("/", 1)[-1]
+        out.append({"url": url, "text": label or "ZIP archive"})
+    return out
+
+
 def case_to_dict(c: Case) -> dict[str, Any]:
     return {
         "id": str(c.id),
@@ -726,6 +807,8 @@ def case_to_dict(c: Case) -> dict[str, Any]:
         "province": c.province,
         "document_count": len(c.document_links or []),
         "source_url": c.source_url,
+        "documents_page_url": documents_page_url(c),
+        "related_zip_links": related_zip_links(c),
     }
 
 
@@ -738,12 +821,9 @@ async def list_crtc_cases(
     *,
     client: CrtcClient | None = None,
 ) -> dict[str, Any]:
-    """Refresh the cache if stale, then filter. Returns a compact, JSON-friendly dict.
-
-    Plain async function for now; Phase 4 wraps it with LangChain's @tool (the wrapper will
-    inject the session) once langchain is added and its docs/version have been checked.
-    """
-    refresh = await refresh_cases(session, client)
+    """Filter the stored case list (refreshed in the background when older than the TTL).
+    Returns a compact, JSON-friendly dict."""
+    refresh = await cached_or_refresh(session, client)
     res = await search_cases(
         session, CaseFilters(q=query, status=status, sector=sector), page_size=limit
     )

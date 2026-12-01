@@ -15,8 +15,8 @@ from app.crtc.cases import (
     SectorFilter,
     SortKey,
     StatusFilter,
+    cached_or_refresh,
     case_to_dict,
-    refresh_cases,
     search_cases,
     suggest_applicants,
 )
@@ -24,6 +24,11 @@ from app.db import get_session
 from app.models import Case, User
 
 router = APIRouter(prefix="/cases", tags=["cases"])
+
+
+class ZipLinkOut(BaseModel):
+    url: str
+    text: str
 
 
 class CaseOut(BaseModel):
@@ -39,6 +44,8 @@ class CaseOut(BaseModel):
     province: str | None
     document_count: int
     source_url: str | None
+    documents_page_url: str
+    related_zip_links: list[ZipLinkOut]
 
 
 class CasesOut(BaseModel):
@@ -96,7 +103,9 @@ async def get_cases(
         deadline_to=deadline_to,
         has_documents=has_documents,
     )
-    refresh = await refresh_cases(session)  # no-op while the cache is fresh
+    # Served from Postgres at once; a stale copy is refreshed in the background (only an empty
+    # database waits for the CRTC).
+    refresh = await cached_or_refresh(session)
     try:
         res = await search_cases(
             session, filters, sort=sort, page=page, page_size=page_size, with_facets=True

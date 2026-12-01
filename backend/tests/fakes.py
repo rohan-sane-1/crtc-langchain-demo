@@ -187,21 +187,55 @@ def filing_row(name="Doe, Jane", typ="INTR", docs=((1000001, "Intervention.PDF",
 # --------------------------------------------------------------------------- fast in-process parse
 
 
-async def fast_parse(path, kind):
-    """Same contract as app.ingest.parse.parse_file_async, but PDFs are read in-process (fast).
-    HTML/DOCX (and every failure mode that matters) still go through the real subprocess."""
-    from app.ingest.chunk import Block
-    from app.ingest.parse import ParsedDocument, ParseFailed, parse_file_async
+def parse_in_process(path, kind):
+    """Run the REAL worker entry point (``parse_worker.main``) in this process and validate its
+    output exactly like the parent does, so the fake can never drift from the real contract.
+    Only the sandbox (subprocess, Job object, timeout) is skipped. Blocking."""
+    import contextlib
+    import io
+    import os
+    import sys
+    import time
 
-    if kind != "pdf":
-        return await parse_file_async(path, kind)
-    doc = pymupdf.open(stream=Path(path).read_bytes(), filetype="pdf")
-    blocks, empty, total = [], 0, 0
-    for i, page in enumerate(doc):
-        got = [b for b in page.get_text("blocks", sort=True) if b[6] == 0 and b[4].strip()]
-        blocks += [Block(b[4], i + 1) for b in got]
-        total += sum(len(b[4].strip()) for b in got)
-        empty += not got
-    if total < 40:
-        raise ParseFailed("needs_ocr")
-    return ParsedDocument(blocks=blocks, pages=doc.page_count, pages_without_text=empty)
+    from app.ingest import parse, parse_worker
+
+    env = parse._worker_env(kind, get_settings().kb_parse_memory_mb)
+    saved_env = {k: os.environ.get(k) for k in env}
+    saved_argv = sys.argv
+    out = io.StringIO()
+    os.environ.update(env)
+    parse_worker._START = time.monotonic()
+    sys.argv = ["parse_worker.py", kind, str(path)]
+    try:
+        with contextlib.redirect_stdout(out):
+            try:
+                parse_worker.main()
+            except SystemExit:
+                pass  # fail() exits after printing its result
+    finally:
+        sys.argv = saved_argv
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return parse._validate(out.getvalue().encode())
+
+
+async def fast_parse(path, kind):
+    """Same contract as app.ingest.parse.parse_file_async, but in-process (fast): the sandbox is
+    skipped, the parsing code and the result validation are the real ones."""
+    return parse_in_process(path, kind)
+
+
+async def fast_parse_legacy(path, target):
+    """Legacy conversion (LibreOffice stub or real) with an in-process parse of the result."""
+    import tempfile
+
+    from app.ingest import parse
+
+    data = parse.convert_legacy(path, target)
+    with tempfile.TemporaryDirectory(prefix="kbconv-fast-", ignore_cleanup_errors=True) as d:
+        converted = Path(d) / f"converted.{target}"
+        converted.write_bytes(data)
+        return parse_in_process(converted, target)

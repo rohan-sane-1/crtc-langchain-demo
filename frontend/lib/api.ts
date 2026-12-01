@@ -1,4 +1,4 @@
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
 export type User = { id: string; email: string; name: string | null };
 export type Chat = {
@@ -67,6 +67,8 @@ export type CaseSummary = {
   province: string | null;
   document_count: number;
   source_url: string | null;
+  documents_page_url: string;
+  related_zip_links: { url: string; text: string }[];
 };
 export type FacetOption = { value: string | number; count: number };
 export type Facets = {
@@ -115,6 +117,8 @@ export type Coverage = {
   failed: DocItem[];
   skipped: DocItem[];
   blocked: DocItem[];
+  pending_docs: DocItem[];
+  incomplete_count: number;
   counts: { pending: number; embedded: number; failed: number; skipped: number; blocked: number };
   reasons: Record<string, Record<string, number>>;
   truncated: Record<string, number>;
@@ -153,12 +157,18 @@ export type SyncStatus = {
 
 export type Citation = {
   id: string;
+  /** Absent on answers saved before downloads existed. */
+  document_id?: string;
   doc_title: string | null;
   filer: string | null;
   filed_date: string | null;
   para_start: number;
   para_end: number;
   page: number | null;
+  /** Last page of the passage; absent on older answers. */
+  page_end?: number | null;
+  /** Server-rendered location, e.g. "p. 4, ¶12". May be "" on answers saved before it existed. */
+  cite?: string;
   url: string | null;
   snippet: string;
 };
@@ -188,5 +198,6 @@ export type ChatEvent =
   | { event: "tool_end"; data: { name: string } }
   | { event: "progress"; data: { phase: string; total: number; done: number; current: string | null } }
   | { event: "final"; data: { message_id: string; run_id: string | null; answer: StructuredAnswer } }
+  | { event: "stopped"; data: { message_id: string | null; answer: StructuredAnswer | null } }
   | { event: "error"; data: { message: string } }
   | { event: "skip"; data: { reason: string } };

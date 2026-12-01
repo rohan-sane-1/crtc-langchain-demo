@@ -152,7 +152,7 @@ async def test_full_sync_end_to_end(kb_db, make_deps, scenario, site, embedder):
 
     async with kb_db.maker() as s:
         c = await s.get(Case, case.id)
-    assert c.last_synced_at and len(c.record_fingerprint) == 64
+    assert c.last_synced_at and len(c.record_fingerprint.split("#")[0]) == 64  # "<sha256>#r<rev>"
 
 
 async def test_second_sync_with_no_changes_does_no_downloads_and_no_embeddings(
@@ -272,6 +272,28 @@ async def test_documents_removed_from_the_record_are_deleted_with_their_chunks(
     assert per_doc == 1 and n > 0  # only beta's chunks remain
 
 
+async def test_a_suspect_empty_filings_list_never_deletes_stored_filings(kb_db, make_deps, scenario, site):
+    """The filings endpoint suddenly answers an empty list for a case with an interventions page
+    (what a wrong key looks like): the filings already stored stay, and the sync says why."""
+    case = await scenario()
+    async with kb_db.maker() as s, s.begin():
+        c = await s.get(Case, case.id)
+        c.document_links = [
+            *c.document_links,
+            {"url": f"{APPS}/portail-portal/eng/listes-lists/interventions/21?f=2026-259&dt=i", "text": "Interventions"},
+        ]
+    deps = make_deps(parse=fast_parse)
+    await sync_case_knowledge_base(case.id, deps=deps)
+    filings = {t for t, d in (await docs_by_title(kb_db, case.id)).items() if d.kind == "filing"}
+    assert len(filings) == 3
+
+    site.add_json(LISTING_URL, filings_payload([]))
+    res = await sync_case_knowledge_base(case.id, deps=deps, force=True)
+    kept = {t for t, d in (await docs_by_title(kb_db, case.id)).items() if d.kind == "filing"}
+    assert kept == filings
+    assert any("no filings" in w for w in res["warnings"])
+
+
 # ----------------------------------------------------------------------------- atomicity
 
 
@@ -351,7 +373,7 @@ async def test_needs_ocr_is_reported_and_not_retried_forever(kb_db, make_deps, s
     deps = make_deps(parse=fast_parse)
     res = await sync_case_knowledge_base(case.id, deps=deps)
     (failed,) = res["failed"]
-    assert failed["reason"].startswith("needs_ocr") and "OCR" in failed["reason"]
+    assert failed["reason"].startswith("needs_ocr") and "Tesseract" in failed["reason"]
     zip_gets = len(site.requests("GET", "TransferToWeb"))
     res2 = await sync_case_knowledge_base(case.id, deps=deps, force=True)
     assert res2["status"] == "up_to_date"  # a permanent failure doesn't force re-downloads
@@ -400,23 +422,17 @@ async def test_unsafe_archives_are_refused_whole(kb_db, make_deps, scenario, sit
     assert not any(t in docs for t in ("evil", "ok"))  # no member of a hostile archive is processed
 
 
-async def test_zip_bomb_is_refused_and_nested_archive_member_is_skipped(kb_db, make_deps, scenario, site):
+async def test_zip_bomb_is_refused_whole(kb_db, make_deps, scenario, site):
     case = await scenario()
     site.add_zip(ZIP_URL, make_zip({"zeros.bin": b"\x00" * (60 * 1024 * 1024)}))
     res = await sync_case_knowledge_base(case.id, deps=make_deps(parse=fast_parse))
     assert any(f["reason"] == "unsafe_archive: zip_bomb" for f in res["failed"])
-
-    inner = make_zip({"deep.pdf": plain_pdf("deep")})
-    site.add_zip(ZIP_URL, make_zip({"inner.zip": inner, "real.pdf": plain_pdf("real")}), "Sat, 06 Jun 2026 00:00:00 GMT")
-    res = await sync_case_knowledge_base(case.id, deps=make_deps(parse=fast_parse), force=True)
-    assert res["embedded"] == 1
-    assert any(s["reason"].startswith("nested_archive") for s in res["skipped"])
     docs = await docs_by_title(kb_db, case.id)
-    assert "deep" not in docs  # the inner archive was never opened
+    assert "zeros" not in docs  # no member of a refused archive gets a row
 
 
 async def test_docx_member_is_extracted_even_when_named_dot_doc(kb_db, make_deps, scenario, site):
-    case = await scenario({"Reply.doc": make_docx(["1. Reply para one.", "2. Reply para two.", "3. Three."]),
+    case = await scenario({"Reply.doc": make_docx(["1. Reply paragraph one with some detail.", "2. Reply paragraph two with more detail.", "3. Three."]),
                            "x.pdf": plain_pdf("x")})
     res = await sync_case_knowledge_base(case.id, deps=make_deps(parse=fast_parse))
     assert res["embedded"] == 2 and res["failed"] == []
@@ -428,7 +444,7 @@ async def test_docx_member_is_extracted_even_when_named_dot_doc(kb_db, make_deps
 
 
 async def test_invisible_characters_are_stripped_from_stored_text(kb_db, make_deps, scenario):
-    html = make_html(["1. Re\u200bne\u200dw\u2060al\ufeff \u202eof\u202c the licen\xadce\x07.", "2. Second.", "3. Third.", "4. Fourth."])
+    html = make_html(["1. Re\u200bne\u200dw\u2060al\ufeff \u202eof\u202c the licen\xadce\x07.", "2. Second paragraph.", "3. Third paragraph.", "4. Fourth paragraph."])
     case = await scenario({"page.html": html})
     await sync_case_knowledge_base(case.id, deps=make_deps(parse=fast_parse))
     docs = await docs_by_title(kb_db, case.id)
@@ -682,3 +698,439 @@ async def test_empty_record_is_a_valid_state(kb_db, make_deps, make_case, site):
 
 def test_zipfile_module_sanity():  # keeps the import used; guards against shadowing
     assert zipfile.is_zipfile
+
+
+# ----------------------------------------------------------------------------- ingest rules (QA round 2)
+
+TXT_BODY = b"Plain notes paragraph one about the tariff.\n\nPlain notes paragraph two about the rates."
+
+
+async def test_corrupt_zip_member_costs_only_itself(kb_db, make_deps, scenario, site):
+    case = await scenario()
+    stored = bytearray(make_zip(default_members(), compress=zipfile.ZIP_STORED))
+    at = bytes(stored).find(BETA) + len(BETA) // 2
+    stored[at] ^= 0xFF  # CRC mismatch in ONE member
+    site.add_zip(ZIP_URL, bytes(stored))
+    await sync_case_knowledge_base(case.id, deps=make_deps(parse=fast_parse))
+
+    docs = await docs_by_title(kb_db, case.id)
+    assert docs["DM#1 - alpha"].status == DocumentStatus.embedded  # before the bad one
+    assert docs["DM#2 - beta"].status == DocumentStatus.failed
+    assert docs["DM#2 - beta"].error.startswith("corrupt_member")
+    assert docs["DM#3 - gamma"].status == DocumentStatus.skipped  # after the bad one: still processed
+    archive = next(d for d in docs.values() if d.kind == "archive")
+    assert archive.status == DocumentStatus.embedded  # the archive is NOT refused as a whole
+
+
+async def test_more_basic_formats_inside_a_zip_are_embedded(kb_db, make_deps, scenario):
+    members = {
+        "DM#1 - alpha.pdf": ALPHA,
+        "DM#2 - notes.txt": TXT_BODY,
+        "DM#3 - rates.csv": b"carrier,rate\nRogers,12\nBell,15\nTelus,14\nShaw,13\nVideotron,11\n",
+        "DM#4 - memo.rtf": rb"{\rtf1\ansi Memo paragraph one about the tariff.\par Memo paragraph two about the rates.\par}",
+    }
+    case = await scenario(members)
+    await sync_case_knowledge_base(case.id, deps=make_deps(parse=fast_parse))
+    docs = await docs_by_title(kb_db, case.id)
+    for title in ("DM#1 - alpha", "DM#2 - notes", "DM#3 - rates", "DM#4 - memo"):
+        assert docs[title].status == DocumentStatus.embedded, (title, docs[title].error)
+    assert docs["DM#2 - notes"].detected_type == "text"
+
+
+async def test_changed_ingest_rules_reprocess_failed_rows_once(kb_db, make_deps, scenario, site):
+    case = await scenario({"DM#1 - alpha.pdf": ALPHA, "DM#2 - notes.txt": TXT_BODY})
+    deps = make_deps(parse=fast_parse)
+    await sync_case_knowledge_base(case.id, deps=deps)
+    notes = (await docs_by_title(kb_db, case.id))["DM#2 - notes"]
+    assert notes.status == DocumentStatus.embedded
+
+    # Simulate a document an OLDER version of the rules had failed permanently, in a case that was
+    # last synced under those older rules (no revision suffix on the fingerprint).
+    async with kb_db.maker() as s, s.begin():
+        row = await s.get(Document, notes.id)
+        row.status, row.error = DocumentStatus.failed, "malformed: the file is corrupt or could not be read"
+        c = await s.get(Case, case.id)
+        c.record_fingerprint = c.record_fingerprint.split("#")[0]
+
+    res = await sync_case_knowledge_base(case.id, deps=deps)  # no force, no flags
+    assert (await docs_by_title(kb_db, case.id))["DM#2 - notes"].status == DocumentStatus.embedded
+    assert res["status"] == "synced"
+    async with kb_db.maker() as s:
+        assert (await s.get(Case, case.id)).record_fingerprint.endswith(pipeline.revision_suffix())
+
+    # ...and only once: the next sync does not look at failed/skipped rows again.
+    before = len(site.document_gets())
+    res = await sync_case_knowledge_base(case.id, deps=deps, force=True)
+    assert res["status"] == "up_to_date" and len(site.document_gets()) == before
+
+
+async def test_explicit_reprocess_retries_permanent_failures_from_the_stored_original(
+    kb_db, make_deps, scenario, site
+):
+    case = await scenario({"DM#1 - alpha.pdf": ALPHA, "DM#2 - notes.txt": TXT_BODY})
+    deps = make_deps(parse=fast_parse)
+    await sync_case_knowledge_base(case.id, deps=deps)
+    notes = (await docs_by_title(kb_db, case.id))["DM#2 - notes"]
+    async with kb_db.maker() as s, s.begin():
+        row = await s.get(Document, notes.id)
+        row.status, row.error = DocumentStatus.failed, "malformed: x"
+
+    await sync_case_knowledge_base(case.id, deps=deps, force=True)  # force alone: still failed
+    assert (await docs_by_title(kb_db, case.id))["DM#2 - notes"].status == DocumentStatus.failed
+    await sync_case_knowledge_base(case.id, deps=deps, force=True, reprocess=True)
+    assert (await docs_by_title(kb_db, case.id))["DM#2 - notes"].status == DocumentStatus.embedded
+
+
+async def test_unsupported_files_keep_their_original_for_download_and_reprocessing(
+    kb_db, make_deps, scenario
+):
+    case = await scenario()  # default members include a legacy .doc (OLE)
+    deps = make_deps(parse=fast_parse)
+    await sync_case_knowledge_base(case.id, deps=deps)
+    gamma = (await docs_by_title(kb_db, case.id))["DM#3 - gamma"]
+    assert gamma.status == DocumentStatus.skipped and gamma.error.startswith("unsupported_type")
+    assert gamma.sha256 and deps.store.has(gamma.sha256)
+
+
+# ----------------------------------------------------------------------------- identity (0005)
+
+
+async def test_shared_url_in_two_cases_syncs_in_both(kb_db, make_deps, scenario, make_case):
+    case_a = await scenario()
+    # A second case that links the very same ZIP: its member URLs equal case A's.
+    case_b = await make_case("2026-260", document_links=[{"url": ZIP_URL, "text": "Procedural requests"}])
+    deps = make_deps(parse=fast_parse)
+    await sync_case_knowledge_base(case_a.id, deps=deps)
+    out = await sync_case_knowledge_base(case_b.id, deps=deps)
+    assert out["status"] != "listing_failed"
+
+    async with kb_db.maker() as s:
+        rows = (await s.execute(select(Document.case_id, Document.source_url, Document.status))).all()
+    urls_a = {u for c, u, _ in rows if c == case_a.id and "#m=" in u}
+    urls_b = {u for c, u, _ in rows if c == case_b.id and "#m=" in u}
+    assert urls_b and urls_b <= urls_a  # same member URLs live in both cases
+    embedded_b = [1 for c, u, st in rows if c == case_b.id and "#m=" in u and st == DocumentStatus.embedded]
+    assert len(embedded_b) == 2  # alpha + beta embedded in case B too
+    async with kb_db.maker() as s:
+        n_chunks_b = await s.scalar(select(func.count()).select_from(Chunk).where(Chunk.case_id == case_b.id))
+    assert n_chunks_b > 0
+
+
+async def test_same_local_file_can_be_ingested_into_two_cases(kb_db, make_deps, make_case, tmp_path):
+    case_a = await make_case("2026-301")
+    case_b = await make_case("2026-302")
+    deps = make_deps(parse=fast_parse)
+    f = tmp_path / "shared.pdf"
+    f.write_bytes(numbered_pdf("shared"))
+    a = await ingest_local_file(case_a.id, f, deps=deps)
+    b = await ingest_local_file(case_b.id, f, deps=deps)
+    assert a["status"] == "embedded" and b["status"] == "embedded"
+    # ingesting again into the same case reuses its row (no duplicate)
+    await ingest_local_file(case_a.id, f, deps=deps)
+    async with kb_db.maker() as s:
+        rows = (await s.execute(select(Document.case_id).where(Document.kind == "local_file"))).all()
+    assert sorted(str(r[0]) for r in rows) == sorted([str(case_a.id), str(case_b.id)])
+
+    # the portal-upload path (a ZIP) also allows the same file in a second case
+    zdata = make_zip({"shared-too.pdf": numbered_pdf("shared-too")})
+    up_a = await ingest_upload(case_a.id, "p.zip", zdata, deps=deps)
+    up_b = await ingest_upload(case_b.id, "p.zip", zdata, deps=deps)
+    assert up_a["embedded"] == 1 and up_b["embedded"] == 1 and not up_b["rejected"]
+
+
+# ----------------------------------------------------------------------------- ZIP completeness (M2)
+
+
+def zip_of(pairs: list[tuple[str, bytes]]) -> bytes:
+    """Like make_zip, but keeps duplicate member names (a dict cannot)."""
+    import io
+    import warnings
+
+    buf = io.BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # zipfile warns about duplicate names
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, body in pairs:
+                z.writestr(name, body)
+    return buf.getvalue()
+
+
+async def members_of(kb_db, case_id):
+    async with kb_db.maker() as s:
+        rows = await s.scalars(
+            select(Document).where(Document.case_id == case_id, Document.kind == "archive_member")
+        )
+        return list(rows)
+
+
+async def children_of(kb_db, parent_id):
+    async with kb_db.maker() as s:
+        return list(await s.scalars(select(Document).where(Document.parent_id == parent_id)))
+
+
+async def test_duplicate_names_in_a_zip_get_distinct_rows(kb_db, make_deps, scenario, site):
+    case = await scenario()
+    site.add_zip(
+        ZIP_URL,
+        zip_of([("a.pdf", numbered_pdf("first")), ("a.pdf", numbered_pdf("second")), ("b.pdf", BETA)]),
+    )
+    await sync_case_knowledge_base(case.id, deps=make_deps(parse=fast_parse))
+    rows = sorted(await members_of(kb_db, case.id), key=lambda d: d.source_url)
+    assert len(rows) == 3 and all(d.status == DocumentStatus.embedded for d in rows)
+    first, second = pipeline.member_url(ZIP_URL, "a.pdf"), pipeline.member_url(ZIP_URL, "a.pdf", 2)
+    assert first != second and second.endswith("~2")
+    by_url = {d.source_url: d for d in rows}
+    assert {first, second} <= set(by_url)
+    assert "first" in (await all_chunks(kb_db, by_url[first].id))[0].text
+    assert "second" in (await all_chunks(kb_db, by_url[second].id))[0].text
+    assert by_url[second].member_path == "2026-259_Procedural requests.zip/a.pdf"
+    assert by_url[second].archive_depth == 1
+
+
+async def test_nested_zips_expand_to_depth_3_and_deeper_fails_explicitly(kb_db, make_deps, scenario, site):
+    case = await scenario()
+    level3 = make_zip({"c.pdf": numbered_pdf("cee"), "deeper.zip": make_zip({"d.pdf": numbered_pdf("dee")})})
+    level2 = make_zip({"b.zip": level3, "b.pdf": numbered_pdf("bee")})
+    site.add_zip(ZIP_URL, make_zip({"a.zip": level2, "top.pdf": plain_pdf("top")}))
+    res = await sync_case_knowledge_base(case.id, deps=make_deps(parse=fast_parse))
+    docs = await docs_by_title(kb_db, case.id)
+    for title in ("top", "b", "c"):
+        assert docs[title].status == DocumentStatus.embedded, (title, docs[title].error)
+    assert (docs["top"].archive_depth, docs["b"].archive_depth, docs["c"].archive_depth) == (1, 2, 3)
+    # the ZIP at depth 3 is not opened: it fails with an explicit reason, and its content has no row
+    too_deep = docs["deeper"]
+    assert too_deep.archive_depth == 3 and too_deep.status == DocumentStatus.failed and too_deep.error.startswith("nesting_too_deep")
+    assert "d" not in docs
+    # containers are rows too (kind archive_member, expanded), but not counted as documents
+    assert docs["a"].status == DocumentStatus.embedded and docs["a"].expected_members == 2
+    assert docs["a"].source_url.count("/m=") == 0 and docs["c"].source_url.count("/m=") == 2
+    assert docs["a"].source_url.split("#", 1)[0] == ZIP_URL
+    assert "deeper" in {d["title"] for d in res["failed"]}
+    cov = await coverage_for(kb_db, case.id)
+    assert "a" not in {d["title"] for d in cov["embedded_docs"]}
+
+
+async def test_size_lying_member_fails_alone_and_later_members_get_rows(kb_db, make_deps, scenario, site):
+    import struct
+
+    data = bytearray(
+        make_zip({"first.pdf": numbered_pdf("first"), "lie.bin": b"\x00" * (20 * 1024 * 1024),
+                  "last.pdf": numbered_pdf("last")})
+    )
+    pos = 0
+    while (pos := bytes(data).find(b"PK\x01\x02", pos)) != -1:
+        n = struct.unpack_from("<H", data, pos + 28)[0]
+        if bytes(data[pos + 46 : pos + 46 + n]) == b"lie.bin":
+            struct.pack_into("<I", data, pos + 24, 1000)  # declared uncompressed size lies
+        pos += 4
+    case = await scenario()
+    site.add_zip(ZIP_URL, bytes(data))
+    await sync_case_knowledge_base(case.id, deps=make_deps(parse=fast_parse))
+    docs = await docs_by_title(kb_db, case.id)
+    assert docs["first"].status == DocumentStatus.embedded and docs["last"].status == DocumentStatus.embedded
+    assert docs["lie"].status == DocumentStatus.failed
+    assert docs["lie"].error.split(":")[0] in ("unsafe_member", "corrupt_member")
+    archive = next(d for d in docs.values() if d.kind == "archive")
+    assert archive.status == DocumentStatus.embedded and len(await children_of(kb_db, archive.id)) == 3
+
+
+async def test_archive_children_reconcile_with_expected_members(kb_db, make_deps, make_case, site):
+    zip_url = f"{APPS}/TransferToWeb/2026/mixed.zip"
+    case = await make_case("2026-7", document_links=[{"url": zip_url, "text": "All"}])
+    site.add_json(f"{LISTING}?f=2026-7&g=num", filings_payload([]))
+    inner = make_zip({"i.pdf": numbered_pdf("inner"), ".DS_Store": b"junk"})
+    site.add_zip(
+        zip_url,
+        zip_of([
+            ("a.pdf", numbered_pdf("a")), ("__MACOSX/._a.pdf", b"junk"), ("inner.zip", inner),
+            ("a.pdf", numbered_pdf("a again")), ("sub/", b""),  # a directory is not a member
+        ]),
+    )
+    res = await sync_case_knowledge_base(case.id, deps=make_deps(parse=fast_parse))
+    async with kb_db.maker() as s:
+        containers = list(await s.scalars(
+            select(Document).where(Document.case_id == case.id, Document.expected_members.is_not(None))
+        ))
+    assert len(containers) == 2  # the archive and the nested one
+    for c in containers:
+        assert len(await children_of(kb_db, c.id)) == c.expected_members
+    assert sorted(c.expected_members for c in containers) == [2, 4]
+    junk = [d for d in await members_of(kb_db, case.id) if d.error and d.error.startswith("os_junk")]
+    assert len(junk) == 2 and all(d.status == DocumentStatus.skipped for d in junk)
+    # junk is a deliberate skip: the record is still complete; containers are not documents
+    assert res["complete"] and res["embedded"] == 3 and res["total_docs_on_record"] == 5
+    # a second, forced pass changes nothing (no rows lost to the nested container being unchanged)
+    again = await sync_case_knowledge_base(case.id, deps=make_deps(parse=fast_parse), force=True)
+    assert again["complete"] and len(await members_of(kb_db, case.id)) == 6
+
+
+async def test_existing_member_urls_are_unchanged_for_unique_names(kb_db, make_deps, scenario):
+    case = await scenario()
+    deps = make_deps(parse=fast_parse)
+    await sync_case_knowledge_base(case.id, deps=deps)
+    # the historical scheme: archive URL + "#m=" + first 16 hex of sha1(name); no suffix
+    assert pipeline.member_url(ZIP_URL, "DM#1 - alpha.pdf") == f"{ZIP_URL}#m=f90ca2ea751db670"
+    before = {d.source_url: d.id for d in await members_of(kb_db, case.id)}
+    assert f"{ZIP_URL}#m=f90ca2ea751db670" in before and len(before) == 3
+    assert all("~" not in u and "/m=" not in u for u in before)
+    await sync_case_knowledge_base(case.id, deps=deps, force=True, reprocess=True)
+    after = {d.source_url: d.id for d in await members_of(kb_db, case.id)}
+    assert after == before  # same URLs, same rows: nothing re-created
+
+
+async def test_same_file_in_two_zips_gets_chunks_for_both(kb_db, make_deps, make_case, site):
+    url_a, url_b = f"{APPS}/TransferToWeb/2026/one.zip", f"{APPS}/TransferToWeb/2026/two.zip"
+    case = await make_case(
+        "2026-7", document_links=[{"url": url_a, "text": "One"}, {"url": url_b, "text": "Two"}]
+    )
+    site.add_json(f"{LISTING}?f=2026-7&g=num", filings_payload([]))
+    shared = numbered_pdf("shared")
+    site.add_zip(url_a, make_zip({"same.pdf": shared}))
+    site.add_zip(url_b, make_zip({"same.pdf": shared, "other.pdf": BETA}))
+    await sync_case_knowledge_base(case.id, deps=make_deps(parse=fast_parse))
+    same = [d for d in await members_of(kb_db, case.id) if d.title == "same"]
+    assert len(same) == 2 and {d.source_url.split("#")[0] for d in same} == {url_a, url_b}
+    for d in same:
+        assert d.status == DocumentStatus.embedded and await chunk_ids(kb_db, d.id)
+
+
+async def test_truncated_download_is_failed_not_processed(kb_db, make_deps, scenario, site):
+    import httpx
+
+    case = await scenario()
+    cut = make_zip(default_members())[:200]  # the connection dropped after 200 of 5000 bytes
+    site.routes[ZIP_URL] = lambda req: httpx.Response(
+        200, content=cut, headers={"content-length": "5000", "content-type": "application/zip"}
+    )
+    parse_calls: list = []
+
+    async def spy(path, kind):
+        parse_calls.append(kind)
+        return await fast_parse(path, kind)
+
+    res = await sync_case_knowledge_base(case.id, deps=make_deps(parse=spy))
+    docs = await docs_by_title(kb_db, case.id)
+    archive = next(d for d in docs.values() if d.kind == "archive")
+    assert archive.status == DocumentStatus.failed
+    assert archive.error == "fetch_failed: truncated: got 200 of 5000 bytes"
+    assert pipeline.is_retryable(archive.error)  # a later sync tries again
+    assert not [d for d in docs.values() if d.kind == "archive_member"]  # nothing was opened
+    assert not any(k in ("zip",) for k in parse_calls)
+    assert any(f["reason"].startswith("fetch_failed: truncated") for f in res["failed"])
+
+
+async def test_portal_upload_expands_nested_zips_and_reports_bad_members(kb_db, make_deps, make_case):
+    case = await make_case("2026-8")
+    deps = make_deps(parse=fast_parse)
+    stored = bytearray(make_zip({"bad.txt": b"A" * 200}, compress=zipfile.ZIP_STORED))
+    stored[bytes(stored).find(b"A" * 200) + 100] ^= 0xFF
+    inner = make_zip({"deep.pdf": numbered_pdf("deep"), "._deep.pdf": b"junk", "bad.zip": bytes(stored)})
+    data = zip_of([("outer.pdf", numbered_pdf("outer")), ("inner.zip", inner), ("outer.pdf", numbered_pdf("outer two"))])
+    out = await ingest_upload(case.id, "p.zip", data, deps=deps)
+    assert out["embedded"] == 3  # outer x2 (distinct bytes), inner/deep
+    reasons = {r["name"]: r["reason"] for r in out["rejected"]}
+    assert reasons["inner.zip/._deep.pdf"].startswith("os_junk")
+    assert reasons["inner.zip/bad.zip/bad.txt"].startswith("corrupt_member")  # costs only itself
+
+
+# ----------------------------------------------------------------------------- review fixes
+
+
+async def test_nested_zip_that_later_fails_does_not_leave_a_false_zip_mismatch(
+    kb_db, make_deps, scenario, site, monkeypatch
+):
+    """Review MF1: sync 1 expands inner.zip (2 PDFs); sync 2 finds it unsafe and deletes its
+    children. The report must stay OK (no 'archive lists 2 files, 0 rows stored') and exit 0."""
+    from app import cli
+    from app.ingest.report import build_report
+
+    case = await scenario()
+    good_inner = make_zip({"one.pdf": numbered_pdf("one"), "two.pdf": numbered_pdf("two")})
+    site.add_zip(ZIP_URL, make_zip({"inner.zip": good_inner, "top.pdf": plain_pdf("top")}))
+    deps = make_deps(parse=fast_parse)
+    await sync_case_knowledge_base(case.id, deps=deps)
+    inner = (await docs_by_title(kb_db, case.id))["inner"]
+    assert inner.status == DocumentStatus.embedded and inner.expected_members == 2
+
+    evil_inner = make_zip({"../evil.pdf": numbered_pdf("evil"), "two.pdf": numbered_pdf("two")})
+    site.add_zip(ZIP_URL, make_zip({"inner.zip": evil_inner, "top.pdf": plain_pdf("top")}))
+    await sync_case_knowledge_base(case.id, deps=deps, force=True)
+    docs = await docs_by_title(kb_db, case.id)
+    assert docs["inner"].status == DocumentStatus.failed
+    assert docs["inner"].error == "unsafe_archive: path_traversal"
+    assert docs["inner"].expected_members is None
+    assert "one" not in docs and "two" not in docs  # its former children are gone
+
+    async with kb_db.maker() as s:
+        rep = await build_report(s)
+    assert rep["integrity_problems"] == []
+    monkeypatch.setattr(cli, "SessionLocal", kb_db.maker)
+    assert await cli._main(["report"]) == 0
+
+
+def test_archive_limits_pass_the_total_entry_cap_explicitly(monkeypatch):
+    monkeypatch.setattr(pipeline._s(), "kb_max_zip_total_entries", 123)
+    assert pipeline._archive_limits().max_total_entries == 123
+
+
+def _small_nested_bomb(fanout: int = 12) -> bytes:
+    leaf = make_zip({f"f{i}.txt": f"file number {i}".encode() for i in range(fanout)})
+    mid = make_zip({f"z{i}.zip": leaf for i in range(fanout)})
+    return make_zip({f"m{i}.zip": mid for i in range(3)})
+
+
+async def test_total_entry_cap_holds_through_the_sync_path(kb_db, make_deps, scenario, site, monkeypatch):
+    cap = 60
+    monkeypatch.setattr(pipeline._s(), "kb_max_zip_total_entries", cap)
+    case = await scenario()
+    site.add_zip(ZIP_URL, _small_nested_bomb())  # unbounded: 3 * (1 + 12 + 144) member rows
+    await sync_case_knowledge_base(case.id, deps=make_deps(parse=fast_parse))
+    rows = await members_of(kb_db, case.id)
+    assert 0 < len(rows) <= cap
+    refused = [r for r in rows if (r.error or "").startswith("unsafe_archive: too_many_entries_total")]
+    assert refused  # the inner ZIPs that would have passed the cap were refused, not expanded
+
+
+async def test_total_entry_cap_holds_through_the_upload_path(kb_db, make_deps, make_case, monkeypatch):
+    cap = 60
+    monkeypatch.setattr(pipeline._s(), "kb_max_zip_total_entries", cap)
+    case = await make_case("2026-9")
+    out = await ingest_upload(case.id, "p.zip", _small_nested_bomb(), deps=make_deps(parse=fast_parse))
+    assert 0 < out["files"] <= cap
+    refused = [r for r in out["rejected"] if r["reason"].startswith("unsafe_archive: too_many_entries_total")]
+    assert refused
+
+
+async def test_pdf_with_unread_scans_and_almost_no_text_ends_with_the_ocr_reason(
+    kb_db, make_deps, make_case, tmp_path
+):
+    """Review should-fix 4: under 50 chars after cleaning, but pages could not be OCR'd: that is
+    needs_ocr (counted by the report), not 'empty'."""
+    from app.ingest.chunk import Block
+    from app.ingest.parse import ParsedDocument
+    from app.ingest.report import build_report
+
+    async def parse(path, kind):
+        return ParsedDocument(
+            blocks=[Block(text="Page 1", page=1)], pages=3, pages_without_text=2,
+            pages_needing_ocr=2, notes=["needs_ocr: 2 page(s) not OCR'd (tesseract unavailable)"],
+        )
+
+    case = await make_case("2026-10")
+    f = tmp_path / "scan.pdf"
+    f.write_bytes(numbered_pdf("scan"))
+    out = await ingest_local_file(case.id, f, title="Scan", deps=make_deps(parse=parse))
+    doc = (await docs_by_title(kb_db, case.id))["Scan"]
+    assert doc.status == DocumentStatus.failed
+    assert doc.error.startswith("needs_ocr") and "Tesseract" in doc.error, (out, doc.error)
+    async with kb_db.maker() as s:
+        rep = await build_report(s)
+    assert rep["cases"][0]["needs_ocr"] == 1
+
+    async def plain_empty(path, kind):
+        return ParsedDocument(blocks=[Block(text="Page 1", page=1)], pages=1, pages_without_text=0)
+
+    f2 = tmp_path / "empty.pdf"
+    f2.write_bytes(numbered_pdf("empty"))
+    await ingest_local_file(case.id, f2, title="Empty", deps=make_deps(parse=plain_empty))
+    assert (await docs_by_title(kb_db, case.id))["Empty"].error.startswith("empty")

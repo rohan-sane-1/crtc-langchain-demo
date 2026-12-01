@@ -100,6 +100,11 @@ class RecordListing:
     source_errors: list[str] = field(default_factory=list)  # human-readable, no document text
     listing_ok: bool = True  # the filings endpoint answered (even if it had zero rows)
     signature_failures: int = 0
+    filings_count: int = 0
+    # The endpoint answered with no filings although the case links to an interventions page. A
+    # wrong `f=` key gets exactly this answer (HTTP 200, empty list), so it is treated as unproven:
+    # reported, and never a reason to delete filings already stored.
+    suspect_empty_filings: bool = False
 
     @property
     def fingerprint(self) -> str:
@@ -115,6 +120,13 @@ def fingerprint(docs: list[RecordDoc]) -> str:
 
 
 # --------------------------------------------------------------------------- filings
+
+
+def has_interventions_page(document_links: list[dict[str, Any]] | None) -> bool:
+    return any(
+        "/listes-lists/interventions/" in urlsplit(str(link.get("url", ""))).path
+        for link in document_links or []
+    )
 
 
 def listing_key(notice_number: str, document_links: list[dict[str, Any]] | None) -> str:
@@ -283,6 +295,14 @@ async def list_record_documents(
         filings, dropped = parse_filings(payload)
         docs += filings
         result.dropped_invalid += dropped
+        result.filings_count = len(filings)
+        if not filings and not dropped and has_interventions_page(case.document_links):
+            result.suspect_empty_filings = True
+            result.source_errors.append(
+                f"The CRTC returned no filings for this case (key {key}) although it has an "
+                "interventions page: either nothing is filed yet or the key is wrong. Filings "
+                "already in the knowledge base are kept."
+            )
     except (CrtcClientError, RecordListingError, ValueError) as e:
         result.listing_ok = False
         result.source_errors.append(f"filings listing unavailable: {type(e).__name__}")
@@ -309,18 +329,34 @@ async def list_record_documents(
         result.dropped_invalid += len(unique) - MAX_DOCS_PER_RECORD
         unique = unique[:MAX_DOCS_PER_RECORD]
 
-    if sign_archives:
-        signed: list[RecordDoc] = []
-        for d in unique:
-            if d.kind == "archive":
-                try:
-                    d = d.model_copy(update={"signature": await archive_signature(client, d.url)})
-                except CrtcClientError:
-                    result.signature_failures += 1  # the download step will report the real reason
-            signed.append(d)
-        unique = signed
     result.documents = unique
+    if sign_archives:
+        result = await sign_listing(result, client)
     return result
+
+
+async def sign_listing(listing: RecordListing, client: CrtcClient) -> RecordListing:
+    """A copy of `listing` whose ZIP archives carry a HEAD-derived signature (change detector).
+    Does not touch the filings endpoint, so it can be applied to a cached unsigned listing."""
+    out = RecordListing(
+        dropped_invalid=listing.dropped_invalid,
+        dropped_duplicate=listing.dropped_duplicate,
+        source_errors=list(listing.source_errors),
+        listing_ok=listing.listing_ok,
+        signature_failures=listing.signature_failures,
+        filings_count=listing.filings_count,
+        suspect_empty_filings=listing.suspect_empty_filings,
+    )
+    signed: list[RecordDoc] = []
+    for d in listing.documents:
+        if d.kind == "archive":
+            try:
+                d = d.model_copy(update={"signature": await archive_signature(client, d.url)})
+            except CrtcClientError:
+                out.signature_failures += 1  # the download step will report the real reason
+        signed.append(d)
+    out.documents = signed
+    return out
 
 
 def _loads(raw: bytes) -> Any:

@@ -80,7 +80,13 @@ application ZIP (`.../TransferToWeb/2026/8340-T114-202605858.zip`).
 
 Sampled contents (open cases, 16 ZIPs, 75 members): 43 PDF, 29 `.doc`, 3 `.xls`. Member names are
 `DM#<id> - <description>.<ext>` and use legacy encodings (accented characters can arrive garbled; we
-only use names as display text). **ZIPs grow as filings arrive**, so a URL alone isn't a change
+only use names as display text).
+
+**ZIPs don't contain copies of the filings** (checked 2026-12-01 against the stored data). The `DM#<id>`
+in member names uses the same numbering as the filings' `DMID=<id>` (7-digit, overlapping ranges). But across
+6 cases with about 1,000 filings and about 325 ZIP members, no ID appeared in both. The ZIPs hold the
+*other* documents (procedural requests, RFI responses, costs), so they can't fill in the blocked filings,
+and a filings-vs-ZIP cross-check would always come back empty. **ZIPs grow as filings arrive**, so a URL alone isn't a change
 detector: we sign each ZIP with `Content-Length | Last-Modified | ETag` from a HEAD request, and
 each member with `CRC32:size`.
 
@@ -130,9 +136,14 @@ parser can't do wildcards) and is tested against these three real files.
    `uv run python -m app.cli ingest-file <notice> <file> --for-url "<document url from the Blocked list>"`.
    It goes through the same magic-byte check, sandboxed parser, chunking and embedding. For a notice or
    letter page, use "Save page as" (HTML) and ingest that.
-2. **Ask the CRTC.** A request to their web team for permission or a feed, or an exception for this
-   client on the Cloudflare side, is the legitimate way to get automated access. The robots.txt rule on
-   `/DocWebBroker/` and the managed challenge are both explicit signals that it is currently off limits.
+2. **Ask the CRTC (the route to fully automatic ingestion).** A request to their web team for permission or
+   a feed, or an exception for this client on the Cloudflare side, is the legitimate way to get automated
+   access. The robots.txt rule on `/DocWebBroker/` and the managed challenge are both explicit signals that it
+   is currently off limits. A ready-to-send request is in [crtc-access-request.md](crtc-access-request.md).
+   Once the CRTC agrees **in writing**, set `KB_ROBOTS_EXCEPTIONS=applications.crtc.gc.ca/DocWebBroker/`
+   (comma-separated `host/path-prefix` entries) and the next sync fetches those files; every use is logged.
+   It only lifts the robots.txt check for the listed prefixes. Cloudflare challenges are never bypassed: if the
+   CRTC allowlists this client on their side, the requests simply stop being challenged.
 3. **Not an option here:** driving a real browser (Playwright etc.) to pass the challenge. That disguises the
    client and is against the ground rules of this project.
 

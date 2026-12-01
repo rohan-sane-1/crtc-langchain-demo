@@ -8,6 +8,7 @@ import pytest
 
 from app.crtc.client import (
     CrtcClient,
+    FetchBlocked,
     FetchFailed,
     ResponseTooLarge,
     TooManyRedirects,
@@ -187,6 +188,21 @@ async def test_oversize_content_length_is_refused_before_reading(make_client):
     with pytest.raises(ResponseTooLarge):
         await client.fetch(URL)
     assert stream.yielded == 0
+
+
+async def test_body_shorter_than_content_length_is_rejected(make_client):
+    def handler(r):
+        return httpx.Response(200, headers={"content-length": "100"}, stream=CountingStream(n_chunks=1, chunk=40))
+
+    client = make_client(handler, max_retries=2)
+    with pytest.raises(FetchFailed, match=r"truncated: got 40 of 100 bytes") as e:
+        await client.fetch(URL)
+    assert not isinstance(e.value, FetchBlocked)
+    assert len(client.seen) == 3  # went through the normal retry loop
+
+    # a complete body, and a content-encoded one (declared length counts encoded bytes), are fine
+    ok = make_client(lambda r: httpx.Response(200, headers={"content-length": "40"}, stream=CountingStream(1, 40)))
+    assert len((await ok.fetch(URL)).content) == 40
 
 
 async def test_response_exactly_at_cap_is_ok(make_client):

@@ -5,7 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type Chat, type User } from "@/lib/api";
 import { BrandLogo } from "@/components/ui/BrandLogo";
-import { Button, IconButton } from "@/components/ui/Button";
+import { Button, IconButton, buttonClass } from "@/components/ui/Button";
 import { FileIcon, LogOutIcon, MenuIcon, PlusIcon, SearchIcon } from "@/components/ui/icons";
 import { Skeleton } from "@/components/ui/Skeleton";
 
@@ -33,8 +33,6 @@ export function AppShell({
   const pathname = usePathname();
   const [navOpen, setNavOpen] = useState(false);
   const [recent, setRecent] = useState<Chat[] | null>(null);
-  const [creating, setCreating] = useState(false);
-  const [createError, setCreateError] = useState<string | null>(null);
   const menuBtn = useRef<HTMLButtonElement>(null);
   const railRef = useRef<HTMLElement>(null);
   const wasOpen = useRef(false);
@@ -70,20 +68,6 @@ export function AppShell({
       menuBtn.current?.focus();
     }
   }, [navOpen]);
-
-  async function newChat() {
-    if (creating) return; // a double click must not create two chats
-    setCreating(true);
-    setCreateError(null);
-    try {
-      const chat = await api<Chat>("/chats", { method: "POST", body: JSON.stringify({}) });
-      router.push(`/chat/${chat.id}`);
-    } catch (e) {
-      setCreateError(e instanceof Error ? e.message : "Could not start a chat");
-    } finally {
-      setCreating(false);
-    }
-  }
 
   async function logout() {
     await api("/auth/logout", { method: "POST" });
@@ -140,15 +124,11 @@ export function AppShell({
         </Link>
 
         <div className="px-4 pb-3">
-          <Button variant="secondary" className="w-full" onClick={newChat} disabled={creating}>
+          {/* The chat is created when a proceeding is selected, so no empty chat is left behind. */}
+          <Link href="/cases" className={`${buttonClass("secondary")} w-full`}>
             <PlusIcon />
             New chat
-          </Button>
-          {createError ? (
-            <p role="alert" className="mt-2 text-caption text-danger">
-              Could not start a chat: {createError}
-            </p>
-          ) : null}
+          </Link>
         </div>
 
         <nav aria-label="Primary" className="px-2">

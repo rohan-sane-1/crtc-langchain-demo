@@ -29,7 +29,9 @@ T0 = datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
 @pytest.fixture(autouse=True)
 def _reset_module_state(monkeypatch):
     monkeypatch.setattr(cases_mod, "_last_refresh", None)
+    monkeypatch.setattr(cases_mod, "_last_failure", None)
     monkeypatch.setattr(cases_mod, "_default_client", None)
+    monkeypatch.setattr(cases_mod, "_bg_tasks", set())
 
 
 async def count(session) -> int:
@@ -171,6 +173,94 @@ async def test_list_crtc_cases_reports_coverage_and_drops(db_session, list_clien
     assert len(list_client.seen) == 1
 
 
+# ----------------------------------------------------------------------------- background refresh
+
+
+@pytest.fixture
+async def gated_fetch(monkeypatch, sample_bytes):
+    """``arm()`` replaces the CRTC list fetch with one that waits for ``gate`` before answering
+    (armed after the test has stored its starting copy, which uses the real fetch)."""
+    gate = asyncio.Event()
+    calls: list[int] = []
+
+    async def fake_fetch(client, url=None):
+        calls.append(1)
+        await gate.wait()
+        return parse_cases(sample_bytes, LIST_URL)
+
+    def arm():
+        monkeypatch.setattr(cases_mod, "fetch_case_list", fake_fetch)
+        return gate, calls
+
+    yield arm
+    gate.set()  # never leave a refresh running against the database the next fixture drops
+    await cases_mod.wait_for_background_refresh()
+
+
+async def _until(pred, timeout: float = 5.0) -> None:
+    async def poll():
+        while not pred():
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(poll(), timeout)
+
+
+async def _last_listed(session) -> datetime | None:
+    await session.rollback()
+    return await session.scalar(select(func.max(Case.last_listed_at)))
+
+
+async def test_stale_list_is_served_at_once_and_refreshed_in_background(
+    db_session, list_client, gated_fetch
+):
+    await refresh_cases(db_session, list_client, now=T0)  # stored copy, far older than the TTL
+    gate, calls = gated_fetch()
+    res = await asyncio.wait_for(cases_mod.cached_or_refresh(db_session, list_client), 2)
+    assert not res.fetched and not res.stale and res.last_listed_at == T0
+    await _until(lambda: calls)  # the refresh started, but nobody waited for it
+    assert calls == [1]
+    assert await _last_listed(db_session) == T0
+    gate.set()
+    await cases_mod.wait_for_background_refresh()
+    assert await _last_listed(db_session) > T0
+
+
+async def test_concurrent_stale_reads_start_one_background_refresh(
+    db_session, list_client, gated_fetch
+):
+    await refresh_cases(db_session, list_client, now=T0)
+    gate, calls = gated_fetch()
+    for _ in range(3):
+        await cases_mod.cached_or_refresh(db_session, list_client)
+    await _until(lambda: calls)
+    gate.set()
+    await cases_mod.wait_for_background_refresh()
+    assert calls == [1]
+
+
+async def test_fresh_list_starts_no_refresh(db_session, list_client, gated_fetch):
+    await refresh_cases(db_session, list_client)  # now: within the TTL
+    _, calls = gated_fetch()
+    await cases_mod.cached_or_refresh(db_session, list_client)
+    await asyncio.sleep(0)
+    assert calls == [] and not cases_mod._bg_tasks
+
+
+async def test_empty_database_waits_for_the_list(db_session, list_client):
+    res = await cases_mod.cached_or_refresh(db_session, list_client)
+    assert res.fetched and await count(db_session) == 13
+
+
+async def test_failed_background_refresh_is_reported_as_stale(db_session, list_client, make_client):
+    await refresh_cases(db_session, list_client, now=T0)
+    broken = make_client(lambda r: httpx.Response(500), max_retries=0)
+    await cases_mod.cached_or_refresh(db_session, broken)
+    await cases_mod.wait_for_background_refresh()
+    res = await cases_mod.cached_or_refresh(db_session, broken)
+    await cases_mod.wait_for_background_refresh()
+    assert res.stale and res.error and await count(db_session) == 13
+
+
 # ----------------------------------------------------------------------------- route
 
 
@@ -227,6 +317,17 @@ async def test_cases_route_sql_injection_attempt_is_harmless(api):
     r = await api.get("/cases", params={"q": "'; DROP TABLE cases; --"})
     assert r.status_code == 200 and r.json()["matched"] == 0
     assert (await api.get("/cases")).json()["total_cases_listed"] == 13
+
+
+async def test_cases_route_does_not_wait_for_a_stale_refresh(api, db_session, list_client, gated_fetch):
+    await refresh_cases(db_session, list_client, now=T0)
+    gate, calls = gated_fetch()
+    r = await asyncio.wait_for(api.get("/cases"), 5)  # the CRTC fetch is still blocked
+    assert r.status_code == 200 and r.json()["total_cases_listed"] == 13
+    assert not r.json()["refreshed"] and not r.json()["stale"]
+    gate.set()
+    await cases_mod.wait_for_background_refresh()
+    assert calls == [1]
 
 
 async def test_cases_route_503_when_nothing_cached_and_fetch_fails(

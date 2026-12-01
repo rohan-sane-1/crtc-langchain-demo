@@ -15,13 +15,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import and_, func, not_, select
+from sqlalchemy import and_, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Case, Chunk, Document, DocumentStatus
 
 LIST_CAP = 200  # items per list in a response; the totals are always exact
-BENIGN_SKIP_PREFIXES = ("duplicate_format",)  # skipped on purpose; does not make the KB incomplete
+BENIGN_SKIP_PREFIXES = ("duplicate_format", "os_junk")  # skipped on purpose; does not make the KB incomplete
 
 
 def split_reason(error: str | None) -> str:
@@ -29,9 +29,18 @@ def split_reason(error: str | None) -> str:
     return (error or "unknown").split(":", 1)[0].strip() or "unknown"
 
 
+def counted_filter():
+    """Rows that count as documents: any expanded container (top-level archive, or a ZIP nested in
+    one) is not a document; its members are."""
+    container = and_(
+        or_(Document.kind == "archive", Document.expected_members.is_not(None)),
+        Document.status == DocumentStatus.embedded,
+    )
+    return not_(container)
+
+
 def _counted(case_id: uuid.UUID):
-    container = and_(Document.kind == "archive", Document.status == DocumentStatus.embedded)
-    return and_(Document.case_id == case_id, not_(container))
+    return and_(Document.case_id == case_id, counted_filter())
 
 
 def _item(d: Document) -> dict[str, Any]:
@@ -43,6 +52,7 @@ def _item(d: Document) -> dict[str, Any]:
         "reason": d.error,
         "reason_code": split_reason(d.error),
         "note": d.note,
+        "pages_needing_ocr": d.pages_needing_ocr or 0,
     }
 
 
@@ -99,6 +109,21 @@ async def coverage(session: AsyncSession, case_id: uuid.UUID) -> dict[str, Any]:
             code = split_reason(err)
             by[code] = by.get(code, 0) + n
         reasons[status.value] = by
+    # Embedded but with scanned pages nobody could read (no Tesseract, OCR cap): searchable for the
+    # pages that have text, but the knowledge base is NOT complete for them.
+    incomplete_q = _counted(case_id) & (Document.status == DocumentStatus.embedded) & (
+        Document.pages_needing_ocr > 0
+    )
+    incomplete_n = await session.scalar(select(func.count()).select_from(Document).where(incomplete_q))
+    incomplete = [
+        _item(d)
+        for d in await session.scalars(
+            select(Document)
+            .where(incomplete_q)
+            .order_by(Document.filed_date.desc().nulls_last(), Document.title)
+            .limit(LIST_CAP)
+        )
+    ]
     benign = sum(
         n for code, n in reasons.get("skipped", {}).items() if code.startswith(BENIGN_SKIP_PREFIXES)
     )
@@ -108,6 +133,7 @@ async def coverage(session: AsyncSession, case_id: uuid.UUID) -> dict[str, Any]:
         and counts["failed"] == 0
         and counts["blocked"] == 0
         and counts["skipped"] == benign
+        and not incomplete_n
     )
     synced = bool(case and case.last_synced_at)
     if total == 0:
@@ -129,6 +155,8 @@ async def coverage(session: AsyncSession, case_id: uuid.UUID) -> dict[str, Any]:
         "skipped": skipped,
         "blocked": blocked,
         "pending_docs": pending,
+        "incomplete": incomplete,
+        "incomplete_count": incomplete_n or 0,
         "counts": counts,
         "reasons": reasons,
         "truncated": {

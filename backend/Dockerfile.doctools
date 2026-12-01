@@ -1,0 +1,81 @@
+# syntax=docker/dockerfile:1.7
+# Doctools image (deploy-architecture.md section 2, decision 003): parse worker + Tesseract
+# (eng+fra) + LibreOffice. Runs with no network, non-root, read-only rootfs, no secrets.
+ARG PYTHON_IMAGE=python:3.13-slim-trixie
+ARG UV_VERSION=0.9.30
+
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
+
+# ---------------------------------------------------------------- deps: doctools venv only
+FROM ${PYTHON_IMAGE} AS deps
+COPY --from=uv /uv /uvx /bin/
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never UV_PROJECT_ENVIRONMENT=/app/.venv
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --only-group doctools --no-install-project
+
+# ---------------------------------------------------------------- base: tools + app
+FROM ${PYTHON_IMAGE} AS base
+# Debian backports CVE fixes without changing the upstream version, so this floor is a minimum,
+# not a patch guarantee: rebuild weekly (D6). Keep in sync with tools.MIN_SOFFICE_VERSION.
+ARG MIN_SOFFICE_VERSION=24.8.4
+RUN apt-get update \
+    && apt-get -y --no-install-recommends upgrade \
+    && apt-get install -y --no-install-recommends \
+        tesseract-ocr tesseract-ocr-eng tesseract-ocr-fra \
+        libreoffice-writer-nogui libreoffice-calc-nogui libreoffice-impress-nogui \
+        fonts-dejavu-core fonts-liberation2 \
+    && rm -rf /var/lib/apt/lists/*
+# pip is not needed at runtime (packages come from uv in the deps stage); its vendored copies of
+# msgpack/urllib3/setuptools only trigger scanner findings.
+RUN rm -rf /usr/local/lib/python3.13/site-packages/pip* /usr/local/bin/pip*
+# The build fails if the tools are wrong: LibreOffice below the floor, or a missing OCR language.
+RUN set -eu; \
+    v="$(soffice --version | sed -n 's/^LibreOffice \([0-9][0-9.]*\).*/\1/p')"; \
+    echo "LibreOffice $v (floor ${MIN_SOFFICE_VERSION})"; \
+    [ -n "$v" ] || { echo "FAIL: cannot read soffice version" >&2; exit 1; }; \
+    lowest="$(printf '%s\n%s\n' "$v" "${MIN_SOFFICE_VERSION}" | sort -V | head -n1)"; \
+    [ "$lowest" = "${MIN_SOFFICE_VERSION}" ] || { echo "FAIL: LibreOffice $v is older than ${MIN_SOFFICE_VERSION}" >&2; exit 1; }; \
+    langs="$(tesseract --list-langs)"; echo "$langs"; \
+    echo "$langs" | grep -qx eng || { echo "FAIL: tesseract lacks eng" >&2; exit 1; }; \
+    echo "$langs" | grep -qx fra || { echo "FAIL: tesseract lacks fra" >&2; exit 1; }
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
+    UV_PROJECT_ENVIRONMENT=/app/.venv UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never \
+    KB_TESSERACT_PATH=/usr/bin/tesseract KB_SOFFICE_PATH=/usr/bin/soffice \
+    DOCTOOLS_SOCKET=/run/doctools/doctools.sock \
+    HOME=/tmp
+RUN groupadd --gid 10000 doctools && useradd --uid 10002 --gid 10000 --no-create-home --shell /usr/sbin/nologin tools \
+    && mkdir -p /run/doctools \
+    && chown 10002:10000 /run/doctools
+WORKDIR /app
+COPY --from=deps /app/.venv /app/.venv
+COPY app ./app
+
+USER 10002:10000
+HEALTHCHECK --interval=15s --timeout=10s --start-period=20s --retries=5 \
+    CMD ["python", "-c", "import httpx,sys;c=httpx.Client(transport=httpx.HTTPTransport(uds='/run/doctools/doctools.sock'),timeout=8);r=c.get('http://doctools/v1/status');sys.exit(0 if r.status_code==200 and r.json()['ocr']['available'] else 1)"]
+CMD ["uvicorn", "app.doctools.main:app", "--uds", "/run/doctools/doctools.sock"]
+
+# ---------------------------------------------------------------- test: + dev group + tests
+# Runs the [T]/[L] tests in local mode: this is the only image that has the binaries.
+FROM base AS test
+USER root
+COPY --from=uv /uv /uvx /bin/
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    UV_COMPILE_BYTECODE=1 uv sync --frozen --only-group doctools --only-group dev --no-install-project \
+    && uv pip install --python /app/.venv/bin/python asyncpg==0.32.0 "sqlalchemy[asyncio]==2.1.9" pgvector==0.5.1 langsmith==0.16.2 tzdata==2026.6 \
+    && chown -R 10002:10000 /app/.venv
+COPY --chown=10002:10000 tests ./tests
+# tests/conftest.py imports asyncpg/sqlalchemy/pgvector/langsmith at collection (the [T]/[L] tests never use them).
+# No network at run time: never let `uv run` try to sync (the venv is built above).
+ENV UV_FROZEN=1 UV_NO_SYNC=1 UV_CACHE_DIR=/tmp/uv-cache PYTEST_ADDOPTS="-p no:cacheprovider"
+USER 10002:10000
+HEALTHCHECK NONE
+CMD ["uv", "run", "pytest", "-q"]
+
+# Default target = runtime image.
+FROM base AS runtime

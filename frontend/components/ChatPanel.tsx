@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { CitationPanel } from "@/components/CitationPanel";
 import { Alert } from "@/components/ui/Alert";
 import { Button } from "@/components/ui/Button";
@@ -17,6 +17,8 @@ import {
 } from "@/lib/api";
 import { postSSE } from "@/lib/sse";
 
+type Queued = { text: string; failed: boolean };
+
 const PRESETS = [
   "Main themes in this case",
   "Industry positions (who argues what)",
@@ -24,7 +26,12 @@ const PRESETS = [
   "What did the CRTC decide?",
 ];
 
-type Progress = { done: number; total: number; current: string | null };
+// Sync progress lives only in the scope row, so the answer area never shows counts or a bar.
+function toolLabel(name: string, label: string): string {
+  if (name === "check_kb_status") return "Looking at what's searchable…";
+  if (name === "refresh_knowledge_base") return "Syncing new documents…";
+  return label;
+}
 
 const pillBase =
   "mx-0.5 inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full border px-1 align-[1px] font-sans text-caption font-semibold tabular-nums transition-colors duration-120 ease-standard";
@@ -105,6 +112,8 @@ function Answer({
       ) : null}
       {s ? (
         s.paragraphs.map((p, i) => <Paragraph key={i} p={p} onCite={onCite} open={open} />)
+      ) : m.content === "Stopped." ? (
+        <p className="text-meta text-ink-3">{m.content}</p>
       ) : (
         <p className="font-serif text-read text-ink">{m.content}</p>
       )}
@@ -160,119 +169,346 @@ function Answer({
   );
 }
 
-export function ChatPanel({ chatId, onTurnDone }: { chatId: string; onTurnDone?: () => void }) {
+function QueueAction({ onClick, children }: { onClick: () => void; children: ReactNode }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="inline-flex h-10 items-center px-1 text-ink-2 underline underline-offset-2 transition-colors duration-120 ease-standard hover:text-ink md:h-6"
+    >
+      {children}
+    </button>
+  );
+}
+
+export function ChatPanel({
+  chatId,
+  onTurnDone,
+  scope,
+}: {
+  chatId: string;
+  onTurnDone?: () => void;
+  /** First row of the composer block: what answers can see. */
+  scope?: ReactNode;
+}) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [streaming, setStreaming] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
-  const [progress, setProgress] = useState<Progress | null>(null);
   const [draft, setDraft] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [input, setInput] = useState("");
+  const [queued, setQueuedState] = useState<Queued | null>(null);
+  const [announcement, setAnnouncement] = useState("");
   const [citation, setCitation] = useState<Citation | null>(null);
   const [rated, setRated] = useState<Record<string, 0 | 1>>({});
-  const opened = useRef(false);
   const bottom = useRef<HTMLDivElement>(null);
+  const inputEl = useRef<HTMLInputElement>(null);
+  // Refs mirror state the async turn code reads after awaits.
+  const queuedRef = useRef<Queued | null>(null);
+  const streamingRef = useRef(false);
+  const stoppingRef = useRef(false);
+  // Bumped when the chat changes or the panel unmounts, so late callbacks do nothing.
+  const genRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const timersRef = useRef(new Set<number>());
+  const retryTimerRef = useRef<number | null>(null);
+  const announceTimerRef = useRef<number | null>(null);
+  const [narrow, setNarrow] = useState(false);
 
-  const runTurn = useCallback(
-    async (body: { content?: string; open?: boolean }) => {
-      setStreaming(true);
-      setError(null);
-      setDraft("");
-      setStatus(body.open ? "Checking knowledge base…" : "Thinking…");
-      setProgress(null);
-      if (body.content) {
+  const later = (fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      timersRef.current.delete(id);
+      fn();
+    }, ms);
+    timersRef.current.add(id);
+    return id;
+  };
+
+  const setQueued = (q: Queued | null) => {
+    queuedRef.current = q;
+    setQueuedState(q);
+  };
+  const announce = (text: string) => {
+    if (announceTimerRef.current !== null) window.clearTimeout(announceTimerRef.current);
+    setAnnouncement("");
+    announceTimerRef.current = window.setTimeout(() => {
+      announceTimerRef.current = null;
+      setAnnouncement(text);
+    }, 50);
+  };
+  const focusInput = (end = false) =>
+    requestAnimationFrame(() => {
+      const el = inputEl.current;
+      if (!el) return;
+      el.focus();
+      if (end) el.setSelectionRange(el.value.length, el.value.length);
+    });
+
+  const runTurn = async (content: string, opts: { fromQueue?: boolean; retried?: boolean } = {}): Promise<void> => {
+    const localId = `local-${Date.now()}`;
+    const gen = genRef.current;
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    stoppingRef.current = false;
+    setStopping(false);
+    streamingRef.current = true;
+    setStreaming(true);
+    setError(null);
+    setDraft("");
+    setStatus("Thinking…");
+    setMessages((ms) => [
+      ...ms,
+      { id: localId, role: "user", content, structured: null, run_id: null, created_at: "" },
+    ]);
+    let outcome: "final" | "stopped" | "error" = "error";
+    let retryAfterBusy = false;
+    const onEvent = (e: ChatEvent) => {
+      switch (e.event) {
+        case "token":
+          setDraft((d) => d + e.data.text);
+          break;
+        case "tool_start":
+          setDraft("");
+          setStatus(toolLabel(e.data.name, e.data.label));
+          break;
+        case "tool_end":
+          break;
+        case "status":
+          setStatus(e.data.label);
+          break;
+        case "progress":
+          break; // shown in the scope row, not in the conversation
+        case "final":
+          outcome = "final";
+          setMessages((ms) => [
+            ...ms,
+            {
+              id: e.data.message_id,
+              role: "assistant",
+              content: "",
+              structured: e.data.answer,
+              run_id: e.data.run_id,
+              created_at: "",
+            },
+          ]);
+          setDraft("");
+          break;
+        case "stopped":
+          outcome = "stopped";
+          setMessages((ms) => [
+            ...ms,
+            {
+              id: e.data.message_id ?? `local-stopped-${Date.now()}`,
+              role: "assistant",
+              content: "Stopped.",
+              structured: e.data.answer,
+              run_id: null,
+              created_at: "",
+            },
+          ]);
+          setDraft("");
+          break;
+        case "error":
+          setError(e.data.message);
+          break;
+      }
+    };
+    let ended = false; // a terminal event arrived
+    const track = (e: ChatEvent) => {
+      if (e.event === "final" || e.event === "error" || e.event === "skip" || e.event === "stopped") ended = true;
+      onEvent(e);
+    };
+    try {
+      await postSSE(`/chats/${chatId}/messages`, { content }, track, ctrl.signal);
+      if (gen !== genRef.current) return;
+      if (!ended && stoppingRef.current) {
+        outcome = "stopped";
         setMessages((ms) => [
           ...ms,
-          { id: `local-${Date.now()}`, role: "user", content: body.content!, structured: null, run_id: null, created_at: "" },
+          { id: `local-stopped-${Date.now()}`, role: "assistant", content: "Stopped.", structured: null, run_id: null, created_at: "" },
         ]);
+      } else if (!ended) {
+        setError("The answer did not arrive. Reload to see it, if it finished.");
       }
-      const onEvent = (e: ChatEvent) => {
-        switch (e.event) {
-          case "token":
-            setDraft((d) => d + e.data.text);
-            break;
-          case "tool_start":
-            setDraft("");
-            setStatus(e.data.label);
-            break;
-          case "tool_end":
-            setProgress(null);
-            break;
-          case "status":
-            setStatus(e.data.label);
-            break;
-          case "progress":
-            if (e.data.total > 0) setProgress({ done: e.data.done, total: e.data.total, current: e.data.current });
-            break;
-          case "final":
-            setMessages((ms) => [
-              ...ms,
-              {
-                id: e.data.message_id,
-                role: "assistant",
-                content: "",
-                structured: e.data.answer,
-                run_id: e.data.run_id,
-                created_at: "",
-              },
-            ]);
-            setDraft("");
-            break;
-          case "error":
-            setError(e.data.message);
-            break;
+    } catch (e) {
+      if (gen !== genRef.current) return; // chat changed or panel unmounted
+      const busy = e instanceof ApiError && (e.status === 409 || e.status === 429);
+      if (busy && opts.fromQueue && !opts.retried) {
+        // The previous turn had not fully cleared yet: undo and try once more shortly.
+        retryAfterBusy = true;
+        setMessages((ms) => ms.filter((m) => m.id !== localId));
+        setQueued({ text: content, failed: false });
+      } else {
+        if (opts.fromQueue) {
+          setMessages((ms) => ms.filter((m) => m.id !== localId));
+          setInput((cur) => (cur ? `${cur} ${content}` : content).slice(0, 2000));
         }
-      };
-      let ended = false; // a "final", "error" or "skip" event arrived
-      const track = (e: ChatEvent) => {
-        if (e.event === "final" || e.event === "error" || e.event === "skip") ended = true;
-        onEvent(e);
-      };
-      try {
-        await postSSE(`/chats/${chatId}/messages`, body, track);
-        if (!ended) setError("The answer did not arrive. Reload to see it, if it finished.");
-      } catch (e) {
-        if (!(body.open && e instanceof ApiError && e.status === 409)) {
-          setError(e instanceof ApiError ? e.message : "Connection lost. Reload to see the answer, if it finished.");
-        }
-      } finally {
-        setStreaming(false);
-        setStatus(null);
-        setProgress(null);
-        setDraft("");
-        onTurnDone?.();
+        setError(e instanceof ApiError ? e.message : "Connection lost. Reload to see the answer, if it finished.");
       }
-    },
-    [chatId, onTurnDone],
-  );
+    }
+    setDraft("");
+    setStatus(null);
+    stoppingRef.current = false;
+    setStopping(false);
+
+    if (retryAfterBusy) {
+      retryTimerRef.current = later(() => {
+        retryTimerRef.current = null;
+        const q = queuedRef.current;
+        if (!q || q.failed) {
+          streamingRef.current = false;
+          setStreaming(false);
+          return;
+        }
+        setQueued(null);
+        void runTurn(q.text, { fromQueue: true, retried: true });
+      }, 1000);
+      return;
+    }
+    const next = queuedRef.current;
+    // A failed queued item is never sent automatically.
+    if (next && !next.failed && outcome !== "error") {
+      // Hand straight over to the queued question; the input never sees an idle gap.
+      setQueued(null);
+      announce(outcome === "stopped" ? "Answer stopped. Sending your queued question." : "Sending your queued question.");
+      onTurnDone?.();
+      later(() => void runTurn(next.text, { fromQueue: true }), 0);
+      return;
+    }
+    if (outcome === "stopped") announce("Answer stopped.");
+    if (next && !next.failed && outcome === "error") {
+      setQueued({ text: next.text, failed: true });
+      announce("Your queued question was not sent because the previous answer failed.");
+    }
+    streamingRef.current = false;
+    setStreaming(false);
+    onTurnDone?.();
+  };
+
+  const stop = async () => {
+    if (!streamingRef.current || stoppingRef.current) return;
+    focusInput();
+    if (retryTimerRef.current !== null) {
+      // Nothing is running in the retry window: drop the pending retry and give the text back.
+      window.clearTimeout(retryTimerRef.current);
+      timersRef.current.delete(retryTimerRef.current);
+      retryTimerRef.current = null;
+      const q = queuedRef.current;
+      setQueued(null);
+      if (q) setInput((cur) => (cur.trim() ? `${cur.trimEnd()} ${q.text}` : q.text).slice(0, 2000));
+      streamingRef.current = false;
+      setStreaming(false);
+      announce("Answer stopped.");
+      onTurnDone?.();
+      return;
+    }
+    stoppingRef.current = true;
+    setStopping(true);
+    try {
+      await api(`/chats/${chatId}/turn/cancel`, { method: "POST" });
+    } catch (e) {
+      stoppingRef.current = false;
+      setStopping(false);
+      setError(e instanceof ApiError ? e.message : "Could not stop the answer.");
+    }
+  };
 
   useEffect(() => {
+    let current = true;
     api<ChatMessage[]>(`/chats/${chatId}/messages`)
       .then((ms) => {
+        if (!current) return;
         setMessages(ms);
         setLoaded(true);
-        if (ms.length === 0 && !opened.current) {
-          opened.current = true;
-          void runTurn({ open: true });
-        }
+        if (ms.length === 0 && window.matchMedia("(min-width: 768px)").matches) focusInput();
       })
       .catch((e) => {
+        if (!current) return;
         setLoaded(true);
         setError(e instanceof ApiError ? `Could not load earlier messages: ${e.message}` : "Could not load earlier messages.");
       });
-  }, [chatId, runTurn]);
+    const timers = timersRef.current;
+    return () => {
+      // Leaving this chat: abort the stream and drop timers and the queue so nothing sends to it later.
+      current = false;
+      genRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+      timers.forEach((id) => window.clearTimeout(id));
+      timers.clear();
+      retryTimerRef.current = null;
+      streamingRef.current = false;
+      stoppingRef.current = false;
+      queuedRef.current = null;
+      setMessages([]);
+      setLoaded(false);
+      setStreaming(false);
+      setStopping(false);
+      setStatus(null);
+      setDraft("");
+      setError(null);
+      setQueuedState(null);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatId]);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 639px)");
+    const upd = () => setNarrow(mq.matches);
+    upd();
+    mq.addEventListener("change", upd);
+    return () => mq.removeEventListener("change", upd);
+  }, []);
+
+  // Asking to see the documents closes any open source, so the panel is not hidden behind it.
+  useEffect(() => {
+    const close = () => setCitation(null);
+    window.addEventListener("kb:show-documents", close);
+    return () => window.removeEventListener("kb:show-documents", close);
+  }, []);
 
   useEffect(() => {
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     bottom.current?.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "end" });
-  }, [messages, draft, status]);
+  }, [messages, draft, status, queued]);
 
   const send = (text: string) => {
     const t = text.trim();
-    if (!t || streaming) return;
-    setInput("");
-    void runTurn({ content: t });
+    if (!t) return;
+    if (!streamingRef.current) {
+      setInput("");
+      void runTurn(t);
+    } else if (!queuedRef.current) {
+      setQueued({ text: t, failed: false });
+      setInput("");
+      announce("Question queued. It sends when this answer finishes.");
+    } else {
+      return; // one question is already waiting
+    }
+    focusInput();
+  };
+
+  const editQueued = () => {
+    const q = queuedRef.current;
+    if (!q) return;
+    setQueued(null);
+    setInput((cur) => (cur.trim() ? `${cur.trimEnd()} ${q.text}` : q.text).slice(0, 2000));
+    focusInput(true);
+  };
+  const removeQueued = () => {
+    setQueued(null);
+    announce("Queued question removed.");
+    focusInput();
+  };
+  const sendQueuedNow = () => {
+    const q = queuedRef.current;
+    if (!q || streamingRef.current) return;
+    setQueued(null);
+    announce("Sending your queued question.");
+    void runTurn(q.text, { fromQueue: true });
+    focusInput();
   };
 
   const feedback = (m: ChatMessage, score: 0 | 1) => {
@@ -326,20 +562,6 @@ export function ChatPanel({ chatId, onTurnDone }: { chatId: string; onTurnDone?:
               <span aria-hidden="true" className="size-2 shrink-0 animate-pulse-dot rounded-full bg-ink-3" />
               {status}
             </p>
-            {progress ? (
-              <div className="mt-2 flex items-center gap-3">
-                <div className="h-[3px] w-40 shrink-0 bg-sunken" aria-hidden="true">
-                  <div
-                    className="h-full bg-ink transition-[width] duration-150 ease-standard"
-                    style={{ width: `${Math.min(100, (progress.done / progress.total) * 100)}%` }}
-                  />
-                </div>
-                <span className="min-w-0 truncate text-meta tabular-nums text-ink-3" title={progress.current ?? undefined}>
-                  {progress.done}/{progress.total}
-                  {progress.current ? ` · ${progress.current}` : ""}
-                </span>
-              </div>
-            ) : null}
             {draft ? (
               <p aria-hidden="true" className="mt-3 whitespace-pre-wrap font-serif text-read text-ink">
                 {draft}
@@ -353,18 +575,40 @@ export function ChatPanel({ chatId, onTurnDone }: { chatId: string; onTurnDone?:
             <p>{error}</p>
           </Alert>
         ) : null}
+        {queued ? (
+          <div className="ml-auto max-w-[85%]">
+            <div className="whitespace-pre-wrap rounded-md border border-line bg-canvas px-4 py-3 text-ui text-ink-2">
+              {queued.text}
+            </div>
+            <p className="mt-1 flex flex-wrap items-center justify-end gap-x-1 text-caption text-ink-3">
+              {queued.failed ? (
+                <>
+                  <span>Not sent because the previous answer failed.</span>
+                  {!streaming ? <QueueAction onClick={sendQueuedNow}>Send now</QueueAction> : null}
+                </>
+              ) : (
+                <span>Sends when this answer finishes</span>
+              )}
+              <span aria-hidden="true">·</span>
+              <QueueAction onClick={editQueued}>Edit</QueueAction>
+              <span aria-hidden="true">·</span>
+              <QueueAction onClick={removeQueued}>Remove</QueueAction>
+            </p>
+          </div>
+        ) : null}
         <div ref={bottom} />
       </div>
 
       <div className="sticky bottom-0 z-20 bg-canvas pb-[max(1rem,env(safe-area-inset-bottom))] before:pointer-events-none before:absolute before:inset-x-0 before:bottom-full before:h-6 before:bg-[linear-gradient(to_bottom,transparent,var(--color-canvas))] before:content-[''] sm:pb-4">
+        {scope}
         <div className="mb-3 flex gap-2 overflow-x-auto sm:flex-wrap sm:overflow-visible">
           {PRESETS.map((p) => (
             <button
               key={p}
               type="button"
               onClick={() => send(p)}
-              disabled={streaming}
-              className="h-10 shrink-0 whitespace-nowrap rounded-sm border border-line bg-canvas px-3 text-meta text-ink-2 transition-colors duration-120 ease-standard hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:bg-transparent disabled:text-ink-4 disabled:hover:bg-transparent md:h-8"
+              disabled={queued !== null && (!queued.failed || streaming)}
+              className="h-10 shrink-0 whitespace-nowrap rounded-sm border border-line bg-canvas px-3 text-meta text-ink-2 transition-colors duration-120 ease-standard hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:bg-sunken disabled:text-ink-3 disabled:hover:bg-sunken md:h-8"
             >
               {p}
             </button>
@@ -378,23 +622,45 @@ export function ChatPanel({ chatId, onTurnDone }: { chatId: string; onTurnDone?:
           }}
         >
           <input
+            ref={inputEl}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             maxLength={2000}
-            disabled={streaming}
-            placeholder="Ask about this proceeding…"
+            placeholder={
+              streaming ? (narrow ? "Ask a follow-up…" : "Ask a follow-up. It sends when this answer finishes.") : "Ask about this proceeding…"
+            }
             aria-label="Your question"
-            className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-ink-3 disabled:cursor-not-allowed"
+            className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-ink-3"
           />
-          <Button type="submit" variant="primary" size="sm" className="h-9" disabled={streaming || !input.trim()}>
+          {streaming ? (
+            <Button type="button" variant="secondary" size="sm" className="h-9 min-w-[5.75rem]" onClick={() => void stop()} disabled={stopping}>
+              {stopping ? "Stopping…" : "Stop"}
+            </Button>
+          ) : null}
+          <Button
+            type="submit"
+            variant={streaming ? "secondary" : "primary"}
+            size="sm"
+            className="h-9"
+            disabled={!input.trim() || (streaming && queued !== null)}
+          >
             <ArrowUpIcon />
-            Ask
+            {streaming ? "Ask next" : "Ask"}
           </Button>
         </form>
         <p className="mt-2 text-center text-caption text-ink-3">
-          Copilot searches this proceeding&apos;s synced documents. Check each citation before relying on it. Enter to
-          send.
+          {queued && !queued.failed ? (
+            "One question is waiting."
+          ) : (
+            <>
+              Check each citation before relying on it.
+              <span className="max-sm:hidden"> Enter to {streaming ? "queue" : "send"}.</span>
+            </>
+          )}
         </p>
+        <div role="status" aria-live="polite" className="sr-only">
+          {announcement}
+        </div>
       </div>
 
       {citation ? <CitationPanel citation={citation} onClose={() => setCitation(null)} /> : null}

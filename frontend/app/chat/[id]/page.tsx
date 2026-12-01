@@ -4,16 +4,17 @@ import Link from "next/link";
 import { use, useEffect, useRef, useState } from "react";
 import { AppShell } from "@/components/AppShell";
 import { ChatPanel } from "@/components/ChatPanel";
-import { KnowledgeBase } from "@/components/KnowledgeBase";
+import { CoverageButton } from "@/components/CoverageButton";
+import { ASIDE_ID, DocumentsPanel, panelHeading } from "@/components/DocumentsPanel";
+import { ScopeRow } from "@/components/ScopeRow";
 import { Alert } from "@/components/ui/Alert";
-import { Button, buttonClass } from "@/components/ui/Button";
-import { ExternalLinkIcon, FileIcon, XIcon } from "@/components/ui/icons";
+import { buttonClass } from "@/components/ui/Button";
+import { FileIcon } from "@/components/ui/icons";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { api, ApiError, type CaseSummary, type Chat } from "@/lib/api";
-import { safeHref } from "@/lib/safe-url";
+import { useCaseSync } from "@/lib/use-case-sync";
+import { useBelowXl } from "@/lib/use-below-xl";
 import { useRequireUser } from "@/lib/use-user";
-
-const ASIDE_ID = "context-panel";
 
 function ConversationSkeleton() {
   return (
@@ -44,8 +45,12 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
   const [theCase, setTheCase] = useState<CaseSummary | null>(null);
   const [contextOpen, setContextOpen] = useState(false);
   const closeBtn = useRef<HTMLButtonElement>(null);
-  const docsBtn = useRef<HTMLButtonElement>(null);
+  const stateBtn = useRef<HTMLButtonElement>(null);
   const wasOpen = useRef(false);
+  const asideRef = useRef<HTMLElement>(null);
+  const returnTo = useRef<HTMLElement | null>(null);
+  const sync = useCaseSync(chat?.case_id);
+  const belowXl = useBelowXl();
 
   useEffect(() => {
     if (!user) return;
@@ -64,82 +69,63 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
         .catch((e) => setCaseError(e instanceof Error ? e.message : "Could not load the proceeding"));
   }, [chat?.case_id]);
 
-  // Drawer (below xl): Escape closes, focus moves in and returns to the Documents button.
+  // Drawer (below xl): Escape closes; opening lands on the first section heading and closing
+  // returns focus to whatever opened it.
   useEffect(() => {
     if (contextOpen) {
       wasOpen.current = true;
-      closeBtn.current?.focus();
+      let r2 = 0;
+      const r1 = requestAnimationFrame(() => {
+        r2 = requestAnimationFrame(() => panelHeading()?.focus({ preventScroll: true }));
+      });
       const onKey = (e: KeyboardEvent) => {
         if (e.key === "Escape" && !document.querySelector('[aria-label="Source"]')) setContextOpen(false);
       };
       document.addEventListener("keydown", onKey);
-      return () => document.removeEventListener("keydown", onKey);
+      return () => {
+        cancelAnimationFrame(r1);
+        cancelAnimationFrame(r2);
+        document.removeEventListener("keydown", onKey);
+      };
     }
     if (wasOpen.current) {
       wasOpen.current = false;
-      docsBtn.current?.focus();
+      (returnTo.current?.isConnected ? returnTo.current : stateBtn.current)?.focus();
+      returnTo.current = null;
     }
   }, [contextOpen]);
 
-  const hasCase = !!chat?.case_id;
-  const caseHref = safeHref(theCase?.source_url ?? null);
+  // Wide screens scroll the panel to its first section; narrower ones open the drawer on it.
+  // The two animation frames let a closing source panel restore its own focus first.
+  function showDocuments(invoker: HTMLElement | null) {
+    window.dispatchEvent(new Event("kb:show-documents"));
+    if (window.matchMedia("(min-width: 80rem)").matches) {
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      asideRef.current?.scrollTo({ top: 0, behavior: reduce ? "auto" : "smooth" });
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => panelHeading()?.focus({ preventScroll: true })),
+      );
+    } else {
+      returnTo.current = invoker;
+      setContextOpen(true);
+    }
+  }
 
+  const hasCase = !!chat?.case_id;
   const context = hasCase ? (
     <>
       {contextOpen ? (
         <div aria-hidden="true" className="fixed inset-0 z-40 bg-scrim xl:hidden" onClick={() => setContextOpen(false)} />
       ) : null}
-      <aside
-        id={ASIDE_ID}
-        aria-label="Case and documents"
-        className={`min-h-0 bg-canvas max-xl:fixed max-xl:inset-y-0 max-xl:right-0 max-xl:z-50 max-xl:w-full max-xl:overflow-y-auto max-xl:shadow-overlay sm:max-xl:w-[400px] xl:static xl:block xl:overflow-y-auto xl:border-l xl:border-line ${
-          contextOpen ? "" : "max-xl:hidden"
-        }`}
-      >
-        <div className="flex h-14 items-center justify-between border-b border-line px-5">
-          <h2 className="text-meta font-semibold text-ink-2">Case</h2>
-          <Button
-            ref={closeBtn}
-            variant="ghost"
-            size="sm"
-            aria-label="Close documents"
-            className="xl:hidden"
-            onClick={() => setContextOpen(false)}
-          >
-            <XIcon />
-            Close
-          </Button>
-        </div>
-        <div className="border-b border-line px-5 py-4">
-          {theCase ? (
-            <>
-              <p className="text-meta font-medium tabular-nums text-ink-2">{theCase.notice_number}</p>
-              {/* upstream text: plain text node only */}
-              <p className="mt-1 font-serif text-ui text-ink">{theCase.title}</p>
-              {caseHref ? (
-                <a
-                  href={caseHref}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className={buttonClass("ghost", "sm", "-ml-3 mt-2")}
-                >
-                  View on CRTC site
-                  <ExternalLinkIcon />
-                </a>
-              ) : null}
-            </>
-          ) : (
-            <div className="space-y-2">
-              <Skeleton className="h-4 w-24" />
-              <Skeleton className="h-4 w-full" />
-            </div>
-          )}
-        </div>
-        {chat && theCase ? <KnowledgeBase caseId={chat.case_id as string} sourceUrl={theCase.source_url} /> : null}
-        <p className="px-5 py-4 text-caption text-ink-3">
-          Thread id: <span className="select-all tabular-nums">{chat?.id}</span>
-        </p>
-      </aside>
+      <DocumentsPanel
+        chatId={id}
+        sync={sync}
+        theCase={theCase}
+        open={contextOpen}
+        onClose={() => setContextOpen(false)}
+        asideRef={asideRef}
+        closeRef={closeBtn}
+      />
     </>
   ) : undefined;
 
@@ -164,20 +150,16 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
               <h1 className="truncate text-ui font-semibold text-ink">{chat?.title}</h1>
             )}
           </div>
-          <div id="kb-status-slot" className="shrink-0" />
-          {hasCase ? (
-            <Button
-              ref={docsBtn}
-              variant="ghost"
-              size="sm"
-              className="xl:hidden"
-              aria-expanded={contextOpen}
-              aria-controls={ASIDE_ID}
-              onClick={() => setContextOpen(true)}
-            >
-              <FileIcon />
-              Documents
-            </Button>
+          {hasCase && theCase ? (
+            <div className="shrink-0">
+              <CoverageButton
+                sync={sync}
+                controls={ASIDE_ID}
+                expanded={belowXl ? contextOpen : undefined}
+                onShow={showDocuments}
+                buttonRef={stateBtn}
+              />
+            </div>
           ) : null}
         </div>
 
@@ -215,7 +197,7 @@ export default function ChatPage({ params }: { params: Promise<{ id: string }> }
           </div>
         ) : theCase ? (
           <div className="flex flex-1 flex-col">
-            <ChatPanel chatId={chat.id} />
+            <ChatPanel chatId={chat.id} scope={<ScopeRow sync={sync} onGetMissing={showDocuments} />} />
           </div>
         ) : (
           <ConversationSkeleton />

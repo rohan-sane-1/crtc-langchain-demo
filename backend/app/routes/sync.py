@@ -1,6 +1,7 @@
 """Knowledge-base sync endpoints.
 
 POST /cases/{id}/sync        start a sync in the background (login + CSRF origin check + rate limit)
+POST /cases/{id}/ensure-fresh  automatic check when a chat opens a case: syncs only if stale/missing
 POST /cases/{id}/upload      upload a ZIP/file the user downloaded from the CRTC site by hand
 GET  /cases/{id}/sync-status progress of a running sync, the last result and live coverage
 
@@ -10,8 +11,10 @@ Origin is not our frontend, in addition to the SameSite=Lax session cookie.
 
 import asyncio
 import math
+import time
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import tempfile
@@ -19,6 +22,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from fastapi import status as http_status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import current_user
@@ -26,15 +30,18 @@ from app.config import get_settings
 from app.db import get_session
 from app.ingest import runner
 from app.ingest.check import check_case_missing_documents
-from app.ingest.pipeline import Deps, default_deps
+from app.ingest.pipeline import Deps, case_is_fresh, default_deps
 from app.ingest.status import coverage, progress_registry
-from app.models import Case, User
+from app.models import Case, Chat, Document, User
 from app.ratelimit import SlidingWindowLimiter
 
 router = APIRouter(prefix="/cases", tags=["sync"])
 
 _s = get_settings()
 sync_limiter = SlidingWindowLimiter(_s.kb_sync_rate_limit, _s.kb_sync_rate_window_s)
+auto_user_limiter = SlidingWindowLimiter(_s.kb_auto_sync_user_limit, _s.kb_auto_sync_window_s)
+auto_global_limiter = SlidingWindowLimiter(_s.kb_auto_sync_global_limit, _s.kb_auto_sync_window_s)
+_auto_started: dict[uuid.UUID, float] = {}  # case id -> monotonic time of its last auto sync
 deps_factory: Callable[[], Deps] = default_deps  # tests replace this with fakes
 
 
@@ -72,6 +79,75 @@ async def start_sync(
     if not runner.start_background_sync(case_id, lambda: deps_factory()):
         return {"state": progress_registry.get(case_id).phase, "started": False}
     return {"state": "queued", "started": True}
+
+
+def _auto_user_limited(user: User = Depends(current_user)) -> User:
+    """Loose per-user backstop on ensure-fresh (the real throttle is per case, see below)."""
+    wait = auto_user_limiter.hit(str(user.id))
+    if wait is not None:
+        raise HTTPException(
+            http_status.HTTP_429_TOO_MANY_REQUESTS,
+            "Too many requests; try again shortly",
+            headers={"Retry-After": str(max(1, math.ceil(wait)))},
+        )
+    return user
+
+
+def _ensure_fresh_body(state: str, cov: dict[str, Any], retry_after: int | None = None) -> dict[str, Any]:
+    return {
+        "state": state,
+        "counts": cov["counts"],
+        "pending": cov["pending"],
+        "failed": len(cov["failed"]),
+        "blocked": len(cov["blocked"]),  # these can only be added by uploading the CRTC zip
+        "last_synced_at": cov["last_synced_at"],
+        "retry_after": retry_after,
+    }
+
+
+@router.post("/{case_id}/ensure-fresh")
+async def ensure_fresh(
+    case_id: uuid.UUID,
+    user: User = Depends(_auto_user_limited),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Idempotent "open this case" hook: start a background sync only if the case is stale or
+    missing documents. ``state`` is one of ``fresh`` (nothing to do, no CRTC request),
+    ``started``, ``queued``/``running`` (a sync is already in flight), or ``deferred`` (a
+    per-case cooldown or the global cap says wait ``retry_after`` seconds).
+
+    The cases are shared public data, so the throttle is per case and global, not per user; a
+    user can only trigger it for a case they have a chat on. Unforced: it only processes
+    stale or missing documents, never re-downloads an unchanged record."""
+    attached = await session.scalar(
+        select(Chat.id).where(Chat.user_id == user.id, Chat.case_id == case_id).limit(1)
+    )
+    case = await session.get(Case, case_id) if attached else None
+    if case is None:
+        raise HTTPException(http_status.HTTP_404_NOT_FOUND, "Case not found")
+    cov = await coverage(session, case_id)
+
+    if runner.is_running(case_id) or progress_registry.running(case_id):
+        phase = progress_registry.get(case_id).phase
+        return _ensure_fresh_body("queued" if phase == "queued" else "running", cov)
+
+    rows = list(await session.scalars(select(Document).where(Document.case_id == case_id)))
+    if case_is_fresh(case, rows, datetime.now(UTC)):
+        return _ensure_fresh_body("fresh", cov)
+
+    s = get_settings()
+    since = time.monotonic() - _auto_started.get(case_id, -math.inf)
+    if since < s.kb_auto_sync_cooldown_s:
+        return _ensure_fresh_body("deferred", cov, math.ceil(s.kb_auto_sync_cooldown_s - since))
+    wait = auto_global_limiter.peek("global")  # spent only once a sync really starts
+    if wait is not None:
+        return _ensure_fresh_body("deferred", cov, max(1, math.ceil(wait)))
+
+    if not runner.start_background_sync(case_id, lambda: deps_factory(), force=False):
+        return _ensure_fresh_body("running", cov)
+    auto_global_limiter.hit("global")
+    _auto_started[case_id] = time.monotonic()
+    return _ensure_fresh_body("started", cov)
 
 
 @router.post("/{case_id}/upload", status_code=http_status.HTTP_202_ACCEPTED)

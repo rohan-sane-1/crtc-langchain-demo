@@ -59,6 +59,26 @@ ROBOTS_ERROR_TTL_S = 300.0
 Resolver = Callable[[str], Awaitable[list[str]]]
 
 
+def _under_prefix(target: str, exception: str) -> bool:
+    """Does ``host/path`` fall under the exception entry on PATH-SEGMENT boundaries?
+
+    ``host/docwebbroker`` (or ``.../``) matches ``host/docwebbroker`` and ``host/docwebbroker/x``
+    but never ``host/docwebbrokerx`` (security review L6). A target that tries dot segments,
+    encoded slashes/dots or backslashes never matches: those are how a prefix is escaped."""
+    low = target.lower()
+    if "\\" in low or any(t in low for t in ("%2e", "%2f", "%5c")):
+        return False
+    host, _, path = low.partition("/")
+    if any(seg in (".", "..") for seg in path.split("/")):
+        return False
+    ex_host, _, ex_path = exception.strip().lower().partition("/")
+    if host != ex_host:
+        return False
+    t = [x for x in path.split("/") if x]
+    e = [x for x in ex_path.split("/") if x]
+    return t[: len(e)] == e
+
+
 class CrtcClientError(Exception):
     """Base class for all client failures."""
 
@@ -81,6 +101,10 @@ class FetchFailed(CrtcClientError):
     def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+class _TruncatedBody(httpx.TransportError):
+    """Body ended before the declared Content-Length; handled by the retry loop."""
 
 
 class FetchBlocked(FetchFailed):
@@ -194,6 +218,14 @@ class CrtcClient:
         self._clock = clock
         self._next_slot = 0.0
         self._robots: dict[str, tuple[RobotsRules, float]] = {}
+        # Permission-based exceptions (empty unless the owner has the CRTC's written OK).
+        self._robots_exceptions = tuple(
+            e.strip().lower() for e in s.kb_robots_exceptions.split(",") if e.strip()
+        )
+
+    def _robots_exception_for(self, parts) -> str | None:
+        target = f"{(parts.hostname or '').lower()}{parts.path or '/'}".lower()
+        return next((e for e in self._robots_exceptions if _under_prefix(target, e)), None)
 
     @property
     def product_token(self) -> str:
@@ -277,6 +309,10 @@ class CrtcClient:
 
     async def _enforce_robots(self, http: httpx.AsyncClient, url: str) -> None:
         parts = urlsplit(url)
+        exception = self._robots_exception_for(parts)
+        if exception:  # permitted in writing by the site owner; always leave a trace
+            log.info("robots.txt exception in use (%s) for %s", exception, parts.hostname)
+            return
         rules = await self._rules_for(http, parts.hostname or "")
         target = parts.path or "/"
         if parts.query:
@@ -322,9 +358,11 @@ class CrtcClient:
             try:
                 resp = await self._stream_once(http, method, url, max_bytes)
             except (httpx.TransportError, httpx.TimeoutException) as e:
-                failure = f"{type(e).__name__}"
+                truncated = isinstance(e, _TruncatedBody)
+                failure = str(e) if truncated else f"{type(e).__name__}"
                 retry_after = None
             else:
+                truncated = False
                 if blocked_mode:
                     self._raise_if_blocked(resp, url)
                 if resp.status_code not in RETRY_STATUSES:
@@ -336,6 +374,8 @@ class CrtcClient:
                 failure = f"HTTP {resp.status_code}"
                 retry_after = _retry_after(resp)
             if attempt >= self.max_retries:
+                if truncated:  # the pipeline records this as a retryable fetch_failed: truncated
+                    raise FetchFailed(failure)
                 raise FetchFailed(f"{failure} from {_safe_url(url)} after {attempt + 1} attempts")
             delay = min(retry_after, MAX_RETRY_AFTER_S) if retry_after else min(2.0**attempt, 20.0)
             attempt += 1
@@ -375,6 +415,12 @@ class CrtcClient:
                 if len(buf) > max_bytes:
                     buf.clear()  # discard immediately; leaving the context closes the stream
                     raise ResponseTooLarge(f"response exceeded {max_bytes} bytes")
+            # A body shorter than the server declared is a cut-off download: treat it as a
+            # transport failure (retried), never as a document. Only checkable when the body was
+            # not content-encoded (the declared length counts the encoded bytes).
+            encoding = r.headers.get("content-encoding", "identity").strip().lower()
+            if declared and declared.isdigit() and encoding in ("", "identity") and len(buf) != int(declared):
+                raise _TruncatedBody(f"truncated: got {len(buf)} of {declared} bytes")
             log.info("fetched %s status=%d bytes=%d", _safe_url(url), r.status_code, len(buf))
             return FetchResult(url, r.status_code, bytes(buf), r.headers)
 
