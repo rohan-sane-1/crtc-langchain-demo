@@ -85,6 +85,8 @@ class Settings(ToolSettings):
     langsmith_endpoint: str = "https://api.smith.langchain.com"
     langsmith_agent_id: str = "langchain-rag-rca"
     langsmith_agent_environment: str = "local"
+    # One `ingest_document` span per document a sync works on (child runs, not new traces).
+    kb_trace_documents: bool = True
 
     # LLM / embeddings (used from Phase 3-4)
     google_api_key: str = ""

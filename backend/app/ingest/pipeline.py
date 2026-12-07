@@ -58,6 +58,7 @@ from app.ingest.parse import ParsedDocument, ParseFailed, parse_file_async, pars
 from app.ingest.segments import build_segments
 from app.ingest.status import Progress, coverage, progress_registry
 from app.ingest.store import OriginalsStore
+from app.ingest.trace import DocTracer
 from app.models import Case, Chunk, Document, DocumentStatus
 
 log = logging.getLogger(__name__)
@@ -952,16 +953,25 @@ async def _run_work(run: Run, work: list[uuid.UUID]) -> None:
     A bounded queue caps how many fetched documents wait in memory."""
     progress = run.progress
     workers = max(1, _s().kb_ingest_workers)
+    # One LangSmith span per document, posted once its outcome is stored (app/ingest/trace.py).
+    tracer = await DocTracer.start(run.deps.session_factory, run.case_id) if work else None
+
+    async def traced(doc: Document, started: datetime) -> None:
+        if tracer is not None:
+            await tracer.emit(doc, started)
+
     if workers == 1:  # the original sequential loop
         for doc_id in work:
             doc = await _load_doc(run, doc_id)
             if doc is None:
                 continue
+            started = datetime.now(UTC)
             await _process(run, doc)
+            await traced(doc, started)
             progress.done += 1
         return
 
-    queue: asyncio.Queue[tuple[Document, Job] | None] = asyncio.Queue(
+    queue: asyncio.Queue[tuple[Document, Job, datetime] | None] = asyncio.Queue(
         maxsize=max(1, _s().kb_ingest_queue_size)
     )
 
@@ -970,23 +980,26 @@ async def _run_work(run: Run, work: list[uuid.UUID]) -> None:
             doc = await _load_doc(run, doc_id)
             if doc is None:
                 continue
+            started = datetime.now(UTC)
             job = await _prepare(run, doc)
             if job is None:  # blocked, failed or nothing to do: already recorded
+                await traced(doc, started)
                 progress.done += 1
                 continue
-            await queue.put((doc, job))
+            await queue.put((doc, job, started))
         for _ in range(workers):
             await queue.put(None)
 
     async def worker() -> None:
         while (item := await queue.get()) is not None:
-            doc, job = item
+            doc, job, started = item
             progress.current = doc.title
 
             async def run_job(_r: Run, _d: Document, job: Job = job) -> None:
                 await job()
 
             await _guarded(run, doc, run_job)
+            await traced(doc, started)
             progress.done += 1
 
     async with asyncio.TaskGroup() as tg:  # an unexpected error cancels the rest and re-raises
