@@ -30,10 +30,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # Compose requires env_file paths to exist; the example holds no secrets and the images
-      # never read it at build time.
-      - name: Prepare placeholder env file
-        run: cp backend/.env.example backend/.env
+      # Compose requires env_file paths to exist and POSTGRES_PASSWORD to be set (it has no
+      # default). Neither is a real secret: the example holds none and the CI database is throwaway.
+      - name: Prepare placeholder env files
+        run: |
+          cp backend/.env.example backend/.env
+          printf 'POSTGRES_PASSWORD=ci-test-password\n' > .env
 
       - name: Validate compose files
         run: docker compose --profile test config -q

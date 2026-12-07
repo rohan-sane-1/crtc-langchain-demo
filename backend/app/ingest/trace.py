@@ -51,7 +51,7 @@ class DocTracer:
         try:
             async with session_factory() as s:
                 notice = await s.scalar(select(Case.notice_number).where(Case.id == case_id))
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  (tracing must never break a sync)
             log.warning("document tracing off for this sync (%s)", type(e).__name__)
             return None
         return cls(parent=parent, notice=notice, session_factory=session_factory)
@@ -63,7 +63,8 @@ class DocTracer:
                 row = await s.get(Document, doc.id)
                 members = (
                     list(await s.scalars(select(Document).where(Document.parent_id == doc.id)))
-                    if row is not None and (row.kind == "archive" or row.expected_members is not None)
+                    if row is not None
+                    and (row.kind == "archive" or row.expected_members is not None)
                     else []
                 )
             if row is None:
@@ -79,7 +80,7 @@ class DocTracer:
             )
             child.end(outputs=outputs, error=error, end_time=datetime.now(UTC))
             child.post()
-        except Exception as e:  # observability must never break a sync
+        except Exception as e:  # noqa: BLE001  (observability must never break a sync)
             log.warning("document span not sent (%s)", type(e).__name__)
 
 
@@ -123,8 +124,12 @@ def describe(
             "expected": row.expected_members,
             "counts": counts,
             "not_embedded": [
-                {"title": m.title, "member_path": m.member_path, "status": m.status.value,
-                 "reason_code": split_reason(m.error)}
+                {
+                    "title": m.title,
+                    "member_path": m.member_path,
+                    "status": m.status.value,
+                    "reason_code": split_reason(m.error),
+                }
                 for m in not_embedded[:MEMBER_LIST_CAP]
             ],
             "not_embedded_truncated": len(not_embedded) > MEMBER_LIST_CAP,
