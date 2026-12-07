@@ -8,9 +8,11 @@ from app.ingest.chunk import (
     Block,
     build_paragraphs,
     chunk_paragraphs,
+    chunk_segments,
     clean_text,
     estimate_tokens,
 )
+from app.ingest.segments import build_segments
 
 
 def blocks(*texts, page=None):
@@ -121,7 +123,7 @@ def test_chunks_hold_whole_paragraphs_with_correct_para_ranges():
 
 
 def test_no_paragraph_is_ever_split_or_duplicated_below_the_oversize_limit():
-    long_para = " ".join(f"word{i}" for i in range(400))  # ~2.7k chars: above target, below oversize
+    long_para = " ".join(f"word{i}" for i in range(250))  # ~1.9k chars: above target, below split limit
     assert TARGET_TOKENS < estimate_tokens(long_para) < OVERSIZE_TOKENS
     paras, numbering = build_paragraphs(blocks("1. short", f"2. {long_para}", "3. short again", "4. end"))
     chunks = chunk_paragraphs(paras, numbering)
@@ -194,3 +196,92 @@ def test_prompt_injection_text_is_kept_verbatim_as_ordinary_text():
     paras, numbering = build_paragraphs(blocks(f"1. {attack}", "2. Normal.", "3. Normal.", "4. Normal."))
     chunks = chunk_paragraphs(paras, numbering)
     assert attack in chunks[0].text  # not removed, not rewritten, not specially marked
+
+
+# ----------------------------------------------------------------------------- segment chunker (M4)
+
+
+def seg_chunks(bl):
+    segs, numbering = build_segments(bl)
+    return segs, numbering, chunk_segments(segs, numbering)
+
+
+def test_short_same_page_segments_merge_with_label_range():
+    bl = [Block(f"{i}. Short paragraph number {i}.", 3) for i in range(1, 7)]
+    _, numbering, chunks = seg_chunks(bl)
+    assert numbering == "source" and len(chunks) == 1
+    c = chunks[0]
+    assert (c.para_start, c.para_end, c.para_label_start, c.para_label_end) == (1, 6, "1", "6")
+    assert (c.page, c.page_end, c.page_pos_start, c.page_pos_end) == (3, None, 1, 6)
+    assert (c.ordinal_start, c.ordinal_end) == (1, 6)
+    # but not across pages
+    bl2 = [Block("1. Short one.", 1), Block("2. Short two.", 1), Block("3. Short three.", 2),
+           Block("4. Short four.", 2)]
+    assert [(c.para_start, c.para_end) for c in seg_chunks(bl2)[2]] == [(1, 2), (3, 4)]
+
+
+def test_long_segment_splits_at_sentences_keeping_its_label():
+    sentences = [f"Sentence {i} of a long numbered paragraph that goes on." for i in range(80)]
+    bl = [Block("1. Intro.", 2), Block("2. " + " ".join(sentences), 2, ), Block("3. Outro.", 2),
+          Block("4. End.", 2)]
+    _, _, chunks = seg_chunks(bl)
+    pieces = [c for c in chunks if c.para_label_start == "2"]
+    assert len(pieces) >= 3
+    for c in pieces:
+        assert c.text.startswith("2. ") and c.page == 2 and c.para_start == c.para_end == 2
+        assert len(c.text) <= 1500 + 5
+        assert c.ordinal_start == c.ordinal_end == 2
+    assert " ".join(c.text.removeprefix("2. ") for c in pieces) == " ".join(sentences)
+
+
+def test_chunks_carry_source_and_ocr_confidence():
+    bl = [Block("Typed text on page one, long enough to stand alone. " * 6, 1),
+          Block("Scanned text on page two. " * 12, 2, source="ocr", ocr_confidence=70.0),
+          Block("More scanned text on page two. " * 12, 2, source="ocr", ocr_confidence=90.0)]
+    _, _, chunks = seg_chunks(bl)
+    assert [(c.source, c.ocr_confidence) for c in chunks] == [("text", None), ("ocr", 70.0), ("ocr", 90.0)]
+    short = [Block("Short typed.", 1), Block("Short scanned.", 1, source="ocr", ocr_confidence=50.0)]
+    (c,) = seg_chunks(short)[2]
+    assert c.source == "mixed" and c.ocr_confidence == 50.0
+
+
+def test_labelled_chunk_text_keeps_n_dot_prefix():
+    texts = [f"{n}. Paragraph {n} " + "word " * 60 for n in range(1, 8)]
+    texts[3:3] = []
+    bl = [Block(t, 1) for t in texts] + [Block("(a) sub item a.", 1), Block("(b) sub item b.", 1)]
+    _, _, chunks = seg_chunks(bl)
+    for c in chunks:
+        for piece in c.text.split("\n\n"):
+            assert piece[:1].isdigit() or piece.startswith("(")  # sub-labels follow their paragraph
+    first_of_each = [int(c.text.split(". ", 1)[0]) for c in chunks]
+    assert first_of_each[0] == 1
+    last = chunks[-1]
+    assert last.para_label_end == "7(b)"
+    assert "(a) sub item a." in last.text and "(b) sub item b." in last.text
+    # a chunk that starts on a sub-label still says which paragraph it belongs to
+    segs, numbering = build_segments([Block("1. One.", 1), Block("2. Two " + "x " * 120, 1), Block("3. Three.", 1),
+                                      Block("(a) " + "alpha " * 40, 1), Block("(b) beta", 1), Block("4. Four.", 1)])
+    out = chunk_segments(segs, numbering)
+    assert any(c.text.startswith("3. (a) ") for c in out) or any("3. Three." in c.text for c in out)
+
+
+def test_unlabelled_chunks_have_positions_and_no_inline_numbers():
+    bl = [Block(f"Plain paragraph {i}. " * 5, 1 + i // 4) for i in range(8)]
+    _segs, numbering, chunks = seg_chunks(bl)
+    assert numbering == "synthetic"
+    assert all(c.para_label_start is None for c in chunks)
+    assert [c.para_start for c in chunks] == [c.ordinal_start for c in chunks]
+    assert all(c.page_pos_start is not None for c in chunks)
+    assert not chunks[0].text.startswith("1. ")
+
+
+def test_spreadsheet_rows_merge_into_row_ranges_within_one_sheet():
+    bl = [Block(f"Rates row {n}: a: {n}", sheet="Rates", row=n) for n in range(2, 6)]
+    bl += [Block(f"Other row {n}: a: {n}", sheet="Other", row=n) for n in range(2, 4)]
+    chunks = seg_chunks(bl)[2]
+    assert [(c.sheet, c.row_start, c.row_end) for c in chunks] == [("Rates", 2, 5), ("Other", 2, 3)]
+
+
+def test_one_enormous_unbroken_token_is_hard_split():
+    chunks = seg_chunks([Block("x" * 6000)])[2]
+    assert len(chunks) == 4 and all(len(c.text) <= 1500 for c in chunks)

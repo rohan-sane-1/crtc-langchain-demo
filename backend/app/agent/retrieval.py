@@ -15,6 +15,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.ingest.cite import render_citation
 from app.ingest.embed import Embedder
 from app.models import Chunk, Document, DocumentStatus
 
@@ -36,6 +37,20 @@ class Hit:
     page: int | None
     url: str | None
     text: str
+    # Provenance for rendering the citation; all optional so old dicts/rows stay valid.
+    page_end: int | None = None
+    para_label_start: str | None = None
+    para_label_end: str | None = None
+    ordinal_start: int | None = None
+    ordinal_end: int | None = None
+    page_pos_start: int | None = None
+    page_pos_end: int | None = None
+    sheet: str | None = None
+    row_start: int | None = None
+    row_end: int | None = None
+    source: str | None = None
+    ocr_confidence: float | None = None
+    cite: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -155,6 +170,35 @@ async def _search(session, embedder, case_id, query, k, filer, rogers_only) -> l
     return [_hit(*by_id[cid]) for cid in top if cid in by_id]
 
 
+def _cite_fields(c: Chunk, d: Document) -> dict[str, Any]:
+    """Citation inputs for a chunk. Rows written before migration 0005 have no label/ordinal
+    columns: derive them from para_start/para_end and the document's numbering."""
+    f: dict[str, Any] = {
+        "page": c.page,
+        "page_end": c.page_end,
+        "label_start": c.para_label_start,
+        "label_end": c.para_label_end,
+        "page_pos_start": c.page_pos_start,
+        "page_pos_end": c.page_pos_end,
+        "ordinal_start": c.ordinal_start,
+        "ordinal_end": c.ordinal_end,
+        "sheet": c.sheet,
+        "row_start": c.row_start,
+        "row_end": c.row_end,
+        "source": c.source,
+        "slide": d.detected_type == "pptx",
+    }
+    legacy = c.ordinal_start is None and c.para_label_start is None and c.sheet is None
+    if legacy:
+        if d.numbering == "source" and c.para_start >= 1:
+            f["label_start"], f["label_end"] = str(c.para_start), str(c.para_end)
+        elif d.numbering == "source":  # front matter, before the author's first number
+            pass
+        else:
+            f["ordinal_start"], f["ordinal_end"] = c.para_start, c.para_end
+    return f
+
+
 def _hit(c: Chunk, d: Document) -> Hit:
     return Hit(
         chunk_id=c.id,
@@ -167,6 +211,19 @@ def _hit(c: Chunk, d: Document) -> Hit:
         page=c.page,
         url=document_link(d.source_url, d.kind, d.detected_type, c.page),
         text=c.text,
+        page_end=c.page_end,
+        para_label_start=c.para_label_start,
+        para_label_end=c.para_label_end,
+        ordinal_start=c.ordinal_start,
+        ordinal_end=c.ordinal_end,
+        page_pos_start=c.page_pos_start,
+        page_pos_end=c.page_pos_end,
+        sheet=c.sheet,
+        row_start=c.row_start,
+        row_end=c.row_end,
+        source=c.source,
+        ocr_confidence=c.ocr_confidence,
+        cite=render_citation(**_cite_fields(c, d)),
     )
 
 
@@ -206,6 +263,43 @@ async def get_paragraphs(
         else:
             parts.append(c.text.strip())
     first = chunks[0] if chunks else None
+    last = chunks[-1] if chunks else None
+    cite = ""
+    cite_extra: dict[str, Any] = {}
+    if first is not None and last is not None:
+        f, g = _cite_fields(first, doc), _cite_fields(last, doc)
+        if f["label_start"] is not None and doc.numbering == "source":
+            # Clip to what was asked for: the returned text only holds paragraphs in range.
+            lo = max(para_start, first.para_start)
+            hi = min(para_end, last.para_end)
+            if first.para_label_start is None or "(" not in first.para_label_start:
+                f["label_start"] = str(lo)
+            if last.para_label_end is None or "(" not in last.para_label_end:
+                g["label_end"] = str(hi)
+        ends = [x for x in (c.page_end or c.page for c in chunks) if x is not None]
+        merged = {
+            **f,
+            "label_end": g["label_end"] if g["label_end"] is not None else f["label_end"],
+            "page_pos_end": g["page_pos_end"],
+            "ordinal_end": g["ordinal_end"],
+            "row_end": g["row_end"],
+            "page_end": max(ends) if ends and first.page is not None and max(ends) > first.page else None,
+            "source": "mixed" if len({c.source for c in chunks}) > 1 else f["source"],
+        }
+        cite = render_citation(**merged)
+        cite_extra = {
+            "page_end": merged["page_end"],
+            "para_label_start": merged["label_start"],
+            "para_label_end": merged["label_end"],
+            "ordinal_start": merged["ordinal_start"],
+            "ordinal_end": merged["ordinal_end"],
+            "page_pos_start": merged["page_pos_start"],
+            "page_pos_end": merged["page_pos_end"],
+            "sheet": merged["sheet"],
+            "row_start": merged["row_start"],
+            "row_end": merged["row_end"],
+            "source": merged["source"],
+        }
     return {
         "document_id": str(doc.id),
         "doc_title": doc.title,
@@ -216,4 +310,6 @@ async def get_paragraphs(
         "page": first.page if first else None,
         "url": document_link(doc.source_url, doc.kind, doc.detected_type, first.page if first else None),
         "text": "\n\n".join(parts),
+        "cite": cite,
+        **cite_extra,
     }

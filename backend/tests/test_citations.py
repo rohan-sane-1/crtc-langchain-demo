@@ -20,6 +20,8 @@ def test_valid_answer_with_headings_and_note():
     assert [c["id"] for c in out["paragraphs"][1]["citations"]] == ["c1", "c2"]
     assert out["paragraphs"][1]["citations"][0]["snippet"].endswith("…")
     assert out["n_citations"] == 2
+    # The download button needs the document id (Hit.document_id is "doc" here).
+    assert out["paragraphs"][1]["citations"][0]["document_id"] == "doc"
 
 
 def test_uncited_paragraph_and_unknown_id_are_flagged():
@@ -42,3 +44,15 @@ def test_registry_dedups_same_chunk():
     assert ctx.register(hit(1)) == "c1"
     assert ctx.register(hit(1)) == "c1"
     assert ctx.register(hit(2)) == "c2"
+
+
+def test_citation_dict_includes_rendered_cite():
+    h = hit(1, 12)
+    h.cite, h.page_end = "p. 2, ¶12", 3
+    out = build_structured_answer("Parties agree [c1].", {"c1": h})
+    c = out["paragraphs"][0]["citations"][0]
+    assert c["cite"] == "p. 2, ¶12" and c["page_end"] == 3 and c["page"] == 2
+    # a Hit built from an old dict (no new fields) still works and has an empty cite
+    old = Hit(**{k: v for k, v in h.as_dict().items() if k in (
+        "chunk_id", "document_id", "doc_title", "filer", "filed_date", "para_start", "para_end", "page", "url", "text")})
+    assert build_structured_answer("x [c1].", {"c1": old})["paragraphs"][0]["citations"][0]["cite"] == ""

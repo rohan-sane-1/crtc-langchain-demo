@@ -8,6 +8,10 @@ os.environ.setdefault("ALLOWED_EMAILS", "me@example.com")
 os.environ.setdefault("CRTC_MIN_REQUEST_INTERVAL_S", "0")
 os.environ.setdefault("LANGSMITH_TRACING", "false")  # never post traces from tests
 os.environ.setdefault("EMBEDDING_DIM", "384")
+os.environ.setdefault("KB_EMBED_WARMUP", "false")  # tests never load torch
+# Tests start from "robots.txt obeyed everywhere" whatever backend/.env says (decision 006 sets
+# it there); a test that needs an exception sets it itself.
+os.environ["KB_ROBOTS_EXCEPTIONS"] = ""
 
 import json
 import uuid
@@ -21,6 +25,29 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 FIXTURES = Path(__file__).parent / "fixtures"
 LIST_URL = "https://applications.crtc.gc.ca/portail-portal/eng/listes-lists/18/data"
+
+
+@pytest.fixture(autouse=True)
+def _reset_list_refresh_cooldown():
+    """The list-refresh failure cooldown is module state; never let it leak between tests."""
+    import app.crtc.cases as cases_mod
+
+    cases_mod._last_failure = None
+    yield
+    cases_mod._last_failure = None
+
+
+@pytest.fixture(autouse=True)
+def _no_record_cache(monkeypatch):
+    """The shared CRTC record-listing cache is module state: off by default so tests that change
+    the fake site between calls see the change. Tests of the cache set the TTL themselves."""
+    from app.config import get_settings
+    from app.crtc import record_cache
+
+    record_cache.clear()
+    monkeypatch.setattr(get_settings(), "crtc_record_cache_ttl_s", 0.0)
+    yield
+    record_cache.clear()
 
 
 @pytest.fixture

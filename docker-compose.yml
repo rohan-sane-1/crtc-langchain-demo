@@ -1,3 +1,20 @@
+# Local/deployable stack (deploy-architecture.md section 3). D1: postgres, migrate, backend.
+# D3: doctools (no network) + doctools-test. D4: scheduler. D5: frontend.
+# The postgres service, container_name, image and volume are unchanged on purpose: the
+# existing dev database in the crtc_pgdata volume is reused as-is. Never `down -v`.
+# Runtime hardening shared by every long-running app container (security review M1): non-root
+# (the image's uid 10001; frontend: node), no capabilities, no setuid escalation, read-only
+# rootfs. Writable paths are only the named volumes and tmpfs mounts listed per service.
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 256
+  tmpfs:
+    - /tmp:size=512m,mode=1777
+
+# POSTGRES_PASSWORD has no default: put it in the repo-root .env (git-ignored) or the shell.
+# See deploy/compose.env.example.
 services:
   postgres:
     image: pgvector/pgvector:0.8.7-pg16
@@ -5,18 +22,182 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: crtc
-      POSTGRES_PASSWORD: crtc
+      # Only used when the data volume is first initialised; an existing volume keeps its password.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in the repo-root .env (see deploy/compose.env.example)}
       POSTGRES_DB: crtc
     ports:
       # Host port 5433 (not 5432) so it doesn't clash with a Postgres already installed on the host.
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - crtc_pgdata:/var/lib/postgresql/data
+    networks: [app]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U crtc -d crtc"]
       interval: 5s
       timeout: 5s
       retries: 10
 
+  migrate:
+    build: &backend_build
+      context: ./backend
+      target: runtime
+    image: crtc-backend:local
+    <<: *hardened
+    user: "10001:10001"
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 1
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    env_file: backend/.env
+    environment: &backend_env
+      DATABASE_URL: postgresql+asyncpg://crtc:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in the repo-root .env}@postgres:5432/crtc
+      DATA_DIR: /data
+      # Runtime CORS/CSRF origin(s) = where the browser loads the frontend (FRONTEND_HOST_PORT).
+      FRONTEND_ORIGINS: ${FRONTEND_ORIGINS:-http://localhost:${FRONTEND_HOST_PORT:-3000}}
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [app]
+
+  backend:
+    <<: *hardened
+    user: "10001:10001"
+    mem_limit: 3g
+    memswap_limit: 3g
+    cpus: 2
+    build: *backend_build
+    image: crtc-backend:local
+    restart: unless-stopped
+    env_file: backend/.env
+    environment:
+      <<: *backend_env
+      REFRESH_CRON_ENABLED: "false"   # scheduled refresh moves to the scheduler service (D4)
+      KB_DOCTOOLS_SOCKET: /run/doctools/doctools.sock   # container mode: tools run in doctools
+    ports:
+      # BACKEND_HOST_PORT lets you move off 8000 if a local uvicorn is running.
+      - "127.0.0.1:${BACKEND_HOST_PORT:-8000}:8000"
+    volumes:
+      - crtc_data:/data
+      - crtc_logs:/app/logs
+      # Connecting to a unix socket works through :ro; it stops doctools planting files here.
+      - doctools_sock:/run/doctools:ro
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      doctools: {condition: service_healthy}
+    networks: [app]
+
+  # Scheduled refresh (D4): supercronic runs scripts/crontab (6-hourly `active`, weekly `all`).
+  # Same image as backend; the API's APScheduler job stays off (REFRESH_CRON_ENABLED=false) so
+  # jobs never double up. The Postgres advisory lock in app/jobs/refresh.py protects anyway.
+  scheduler:
+    <<: *hardened
+    user: "10001:10001"
+    mem_limit: 3g
+    memswap_limit: 3g
+    cpus: 2
+    build: *backend_build
+    image: crtc-backend:local
+    restart: unless-stopped
+    command: ["supercronic", "/app/scripts/crontab"]
+    env_file: backend/.env
+    environment:
+      <<: *backend_env
+      REFRESH_CRON_ENABLED: "false"
+      KB_DOCTOOLS_SOCKET: /run/doctools/doctools.sock
+      TZ: America/Toronto
+    volumes:
+      - crtc_data:/data
+      - crtc_logs:/app/logs   # refresh-YYYY-MM-DD.log and alerts.log
+      - doctools_sock:/run/doctools:ro
+    healthcheck: {disable: true}   # the image HEALTHCHECK probes the API port, which is not served here
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      doctools: {condition: service_healthy}
+    networks: [app]
+
+  # Next.js standalone server (D5). NEXT_PUBLIC_* are inlined at build time (not secrets): the
+  # browser calls the API at NEXT_PUBLIC_API_URL, so it must be the host-visible backend URL.
+  frontend:
+    <<: *hardened
+    user: "1000:1000"   # the image's `node` user
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 1
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /app/.next/cache:size=256m,uid=1000,gid=1000   # Next's runtime cache; the rest of /app is root-owned
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+        NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${NEXT_PUBLIC_GOOGLE_CLIENT_ID:-}
+    image: crtc-frontend:local
+    restart: unless-stopped
+    ports:
+      # FRONTEND_HOST_PORT lets you move off 3000 if `next dev` is running.
+      - "127.0.0.1:${FRONTEND_HOST_PORT:-3000}:3000"
+    networks: [app]
+
+  # Parses hostile files (MuPDF, Tesseract, LibreOffice). No network at all, no secrets, no
+  # app volumes, non-root, read-only rootfs, capped resources (decision 003).
+  doctools: &doctools
+    build: &doctools_build
+      context: ./backend
+      dockerfile: Dockerfile.doctools
+      target: runtime
+    image: crtc-doctools:local
+    restart: unless-stopped
+    network_mode: none
+    env_file: deploy/doctools.env   # no .env, no secrets
+    user: "10002:10000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 4g
+    memswap_limit: 4g
+    cpus: 2
+    pids_limit: 128
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    volumes:
+      - doctools_sock:/run/doctools
+
+  backend-test:
+    profiles: [test]
+    build:
+      context: ./backend
+      target: test
+    image: crtc-backend-test:local
+    # No env_file: tests need no secrets. They create/drop throwaway databases on the postgres service.
+    environment:
+      DATABASE_URL: postgresql+asyncpg://crtc:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in the repo-root .env}@postgres:5432/crtc
+      DATA_DIR: /tmp/data
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [app]
+
+  # Runs the [T]/[L] tests (real Tesseract/LibreOffice) under the same restrictions as doctools.
+  doctools-test:
+    <<: *doctools
+    profiles: [test]
+    build:
+      <<: *doctools_build
+      target: test
+    image: crtc-doctools-test:local
+    restart: "no"
+    volumes: []   # never touch the live socket volume
+    tmpfs:
+      - /tmp:size=1g,mode=1777,exec   # doctools itself keeps the default noexec; stub-tool tests need exec
+    healthcheck: {disable: true}
+    environment:
+      DOCTOOLS_CANARIES: "1"   # collect tests/doctools (only valid inside this container)
+      KB_LIBREOFFICE_ENABLED: "true"   # [L] tests need it; deploy/doctools.env decides production
+
+networks:
+  app:
+
 volumes:
   crtc_pgdata:
+  crtc_data:
+  crtc_logs:
+  doctools_sock:

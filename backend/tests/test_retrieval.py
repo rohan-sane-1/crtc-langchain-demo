@@ -119,3 +119,45 @@ async def test_search_on_synced_case_returns_embedded_docs(kb_db, make_deps, sce
     async with kb_db.maker() as s:
         hits = await retrieval._search(s, embedder, case.id, "applicant states tariff change", 5, None, False)
     assert hits and all(h.doc_title for h in hits)
+
+
+async def test_get_paragraphs_still_slices_labelled_documents(kb_db, embedder):
+    a = await _case(kb_db, "A-M4")
+    text = "5. Five.\n\n6. Six starts here\nand goes on.\n\n7. Seven."
+    text2 = "8. Eight.\n\n8. (a) sub item\n\n9. Nine."
+    async with kb_db.maker() as s, s.begin():
+        d = Document(
+            case_id=a, source_url="https://applications.crtc.gc.ca/x/m4.pdf", title="M4",
+            kind="filing", status=DocumentStatus.embedded, numbering="source", detected_type="pdf",
+        )
+        s.add(d)
+        await s.flush()
+        v1, v2, v3 = await embedder.embed_passages([text, text2, "old row"])
+        s.add(Chunk(document_id=d.id, case_id=a, para_start=5, para_end=7, page=4, page_end=5,
+                    para_label_start="5", para_label_end="7", ordinal_start=5, ordinal_end=7,
+                    page_pos_start=1, page_pos_end=3, source="text", text=text, embedding=v1))
+        s.add(Chunk(document_id=d.id, case_id=a, para_start=8, para_end=9, page=5,
+                    para_label_start="8", para_label_end="9", ordinal_start=8, ordinal_end=10,
+                    source="ocr", text=text2, embedding=v2))
+        # a row written before migration 0005: every new column is NULL
+        s.add(Chunk(document_id=d.id, case_id=a, para_start=30, para_end=31, page=9, text="old row",
+                    embedding=v3))
+    async with kb_db.maker() as s:
+        got = await retrieval.get_paragraphs(s, d.id, a, 6, 6)
+        assert got["text"] == "6. Six starts here\nand goes on."
+        assert got["cite"] == "pp. 4–5, ¶6"
+        got = await retrieval.get_paragraphs(s, d.id, a, 7, 8)
+        assert got["text"] == "7. Seven.\n\n8. Eight.\n\n8. (a) sub item"
+        assert got["cite"].startswith("pp. 4–5, ¶7–8") and got["cite"].endswith("(OCR)")
+        old = await retrieval.get_paragraphs(s, d.id, a, 30, 31)
+        assert old["cite"] == "p. 9, ¶30–31"  # NULL columns: derived from para_start/para_end
+
+
+async def test_hits_carry_cite_and_tolerate_old_rows(kb_db, embedder):
+    a = await _case(kb_db, "A-M4b")
+    await _add_doc(kb_db, embedder, a, title="Old", filer="X", paras=["rates are high"], url="https://x.crtc.gc.ca/o.pdf")
+    async with kb_db.maker() as s:
+        docs = await retrieval.hybrid_search(s, embedder, a, "rates", k=3)
+    hit = retrieval.hits_from_docs(docs)[0]
+    assert hit.cite == "p. 2, ¶1"  # old row (numbering=source, no new columns)
+    assert hit.source is None and hit.ordinal_start is None

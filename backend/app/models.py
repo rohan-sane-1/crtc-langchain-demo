@@ -11,11 +11,13 @@ from sqlalchemy import (
     Date,
     DateTime,
     Enum,
+    Float,
     ForeignKey,
     Index,
     Integer,
     SmallInteger,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
@@ -140,6 +142,8 @@ class Document(Base):
     __tablename__ = "documents"
     __table_args__ = (
         Index("ix_documents_case_status", "case_id", "status"),
+        Index("ix_documents_parent_id", "parent_id"),
+        UniqueConstraint("case_id", "source_url", name="uq_documents_case_source_url"),
         CheckConstraint(
             "numbering IS NULL OR numbering IN ('source', 'synthetic')", name="ck_documents_numbering"
         ),
@@ -147,7 +151,7 @@ class Document(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     case_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("cases.id", ondelete="CASCADE"))
-    source_url: Mapped[str] = mapped_column(Text, unique=True)
+    source_url: Mapped[str] = mapped_column(Text)
     title: Mapped[str | None] = mapped_column(Text)
     filer: Mapped[str | None] = mapped_column(Text)
     filed_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -167,6 +171,18 @@ class Document(Base):
     source_signature: Mapped[str | None] = mapped_column(Text)  # change detector (size/date/crc)
     note: Mapped[str | None] = mapped_column(Text)  # non-fatal warning on an embedded doc
     attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Added in migration 0005 (ingest completeness)
+    parent_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE")
+    )  # the archive (or nested archive) this row came from
+    member_path: Mapped[str | None] = mapped_column(Text)  # e.g. Bundle.zip/inner.zip/a.pdf
+    archive_depth: Mapped[int | None] = mapped_column(SmallInteger)  # 1 = member of a top-level ZIP
+    expected_members: Mapped[int | None] = mapped_column(Integer)  # NOT NULL = container row
+    n_segments: Mapped[int | None] = mapped_column(Integer)
+    ocr_pages: Mapped[int | None] = mapped_column(Integer)
+    pages_needing_ocr: Mapped[int | None] = mapped_column(Integer)
+    ocr_confidence: Mapped[float | None] = mapped_column(Float)
+    ingest_revision: Mapped[int | None] = mapped_column(SmallInteger)
 
     chunks: Mapped[list["Chunk"]] = relationship(cascade="all, delete-orphan")
 
@@ -182,6 +198,7 @@ class Chunk(Base):
         ),
         Index("ix_chunks_tsv", "tsv", postgresql_using="gin"),
         Index("ix_chunks_case_id", "case_id"),
+        CheckConstraint("source IS NULL OR source IN ('text', 'ocr', 'mixed')", name="ck_chunks_source"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
@@ -193,6 +210,19 @@ class Chunk(Base):
     para_end: Mapped[int] = mapped_column(Integer)
     page: Mapped[int | None] = mapped_column(Integer)
     text: Mapped[str] = mapped_column(Text)
+    # Added in migration 0005 (citation provenance)
+    page_end: Mapped[int | None] = mapped_column(Integer)
+    para_label_start: Mapped[str | None] = mapped_column(Text)
+    para_label_end: Mapped[str | None] = mapped_column(Text)
+    ordinal_start: Mapped[int | None] = mapped_column(Integer)
+    ordinal_end: Mapped[int | None] = mapped_column(Integer)
+    page_pos_start: Mapped[int | None] = mapped_column(Integer)
+    page_pos_end: Mapped[int | None] = mapped_column(Integer)
+    sheet: Mapped[str | None] = mapped_column(Text)
+    row_start: Mapped[int | None] = mapped_column(Integer)
+    row_end: Mapped[int | None] = mapped_column(Integer)
+    source: Mapped[str | None] = mapped_column(Text)  # text | ocr | mixed
+    ocr_confidence: Mapped[float | None] = mapped_column(Float)
     embedding: Mapped[list[float]] = mapped_column(Vector(EMBEDDING_DIM))
     tsv: Mapped[str] = mapped_column(
         TSVECTOR, Computed("to_tsvector('english', text)", persisted=True)

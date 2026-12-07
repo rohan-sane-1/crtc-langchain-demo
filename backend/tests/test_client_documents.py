@@ -139,6 +139,32 @@ async def test_robots_disallowed_path_is_never_requested(make_client, site):
     assert site.requests(contains="robots.txt") == [f"{APPS}/robots.txt"]
 
 
+async def test_robots_exception_only_applies_when_the_owner_configured_it(make_client, site, monkeypatch):
+    """The CRTC's written permission is the ONLY way past robots.txt, and it is opt-in."""
+    from app.config import get_settings
+
+    url = f"{APPS}/DocWebBroker/OpenDocument.aspx?DMID=1663270"
+    site.add(url, make_pdf(["1. permitted"]))
+
+    default = client_for(make_client, site)  # no exceptions configured
+    assert default._robots_exceptions == ()
+    with pytest.raises(RobotsDisallowed):
+        await default.fetch_document(url)
+
+    monkeypatch.setenv("KB_ROBOTS_EXCEPTIONS", "applications.crtc.gc.ca/DocWebBroker/OpenDocument.aspx")
+    get_settings.cache_clear()
+    try:
+        permitted = client_for(make_client, site)
+        assert permitted._robots_exceptions == ("applications.crtc.gc.ca/docwebbroker/opendocument.aspx",)
+        assert (await permitted.fetch_document(url)).status_code == 200
+        # a path outside the permitted prefix is still governed by robots.txt
+        with pytest.raises(RobotsDisallowed):
+            await permitted.fetch_document(f"{APPS}/DocWebBroker/Other.aspx?DMID=1")
+    finally:
+        monkeypatch.undo()
+        get_settings.cache_clear()
+
+
 async def test_robots_is_fetched_once_per_host_and_cached(make_client, site):
     site.add(DOC, b"%PDF-")
     client = client_for(make_client, site)

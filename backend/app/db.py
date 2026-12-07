@@ -5,7 +5,8 @@ from sqlalchemy.orm import DeclarativeBase
 
 from app.config import get_settings
 
-engine = create_async_engine(get_settings().database_url, pool_pre_ping=True)
+# hide_parameters: bound values (document text, URLs) must never appear in DBAPIError messages/logs.
+engine = create_async_engine(get_settings().database_url, pool_pre_ping=True, hide_parameters=True)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 
