@@ -78,6 +78,30 @@ AI apps:
 
 ### What happens when you ask a question
 
+```mermaid
+flowchart TD
+    Q["💬 You ask a question"] --> N["The app adds a coverage note<br/><i>41 of 43 documents searchable</i>"]
+    N --> A["🤖 AI model: Google Gemini<br/>decides what to look up<br/><i>switches to a backup model if busy</i>"]
+    A -- "searches, often several times" --> S["🔎 Search tool<br/>meaning-based + exact-word search<br/><i>only this case's documents</i>"]
+    S -- "passages labelled c1, c2, c3 …" --> A
+    A -- "writes an answer citing [c1] [c3]" --> C(["✅ Citation check<br/>every paragraph cites a real passage?"])
+    C -- "yes" --> U["📄 Answer appears on screen<br/>clicking a citation opens the source paragraph"]
+    C -- "no: asked to fix it, once" --> A
+    C -- "still failing after the fix" --> W["⚠️ Answer shown with a warning"]
+
+    L["📊 LangSmith records every step<br/>timings, searches, passages, quality scores"]
+    A -.-> L
+    S -.-> L
+    C -.-> L
+
+    classDef ai fill:#e8f0fe,stroke:#4a6fd1,color:#1a2b5c
+    classDef check fill:#e7f6ec,stroke:#3a9a5b,color:#173d24
+    classDef monitor fill:#f3f3f3,stroke:#999,color:#333,stroke-dasharray: 4 3
+    class A,S ai
+    class C check
+    class L monitor
+```
+
 1. **The app tells the AI what it can read.** Before the question, the app adds a short note such
    as "43 documents on record, 41 searchable", so the AI knows when its answer may be incomplete.
 2. **The AI decides what to look up.** It doesn't answer from memory. It searches the case's
