@@ -62,12 +62,24 @@ The AI is built on three open-source tools from LangChain:
 ### Answering a question
 
 ```mermaid
-flowchart LR
-    Q["Question"] --> A["Agent"]
-    A <-->|"search"| S[("Hybrid search")]
-    A --> C{"Citation<br/>check"}
-    C -- "pass" --> U["Cited answer"]
-    C -.->|"fail: retry once"| A
+flowchart TD
+    Q["Question from the user"] --> N["App adds a coverage note<br/><i>what the AI can and can't read</i>"]
+    N --> A["AI model plans what to look up"]
+    A -- "search" --> S["Hybrid search<br/><i>this case's documents only</i>"]
+    S -- "passages labelled c1, c2, c3" --> A
+    A -- "draft answer with citations" --> C{"Citation<br/>check"}
+    C -- "pass" --> U["Answer shown<br/>with clickable sources"]
+    C -- "fail: one retry" --> A
+    C -- "fail after retry" --> W["Answer shown<br/>with a warning"]
+
+    classDef step fill:#F8FAFC,stroke:#94A3B8,color:#0F172A
+    classDef ai fill:#EEF2FF,stroke:#6366F1,color:#1E1B4B
+    classDef check fill:#ECFDF5,stroke:#10B981,color:#064E3B
+    classDef warn fill:#FFFBEB,stroke:#F59E0B,color:#78350F
+    class Q,N,U step
+    class A,S ai
+    class C check
+    class W warn
 ```
 
 1. **Coverage note.** Before the question reaches the AI, the app adds a line such as *43
@@ -81,7 +93,7 @@ flowchart LR
    end every paragraph of its answer with the labels it relied on.
 5. **Citation check.** Before an answer is shown, the app checks that every paragraph has a
    citation and that each label came from a real search result. If the check fails, the AI gets
-   one chance to fix the answer. If it still fails, the answer is shown with a warning.
+   one chance to fix the answer.
 
 ### Challenges and how they were solved
 
@@ -175,24 +187,68 @@ The decision is recorded in [decision 005](docs/decisions/005-chat-latency.md).
 ## Architecture
 
 ```mermaid
-flowchart LR
-    UI["Next.js app"] <--> API["FastAPI"]
-    API --> AG["Agent"]
-    API --> ING["Ingestion"]
-    AG --> G["Gemini"]
-    AG --> DB[("Postgres<br/>pgvector")]
-    ING --> DB
-    ING --> DOC["Doctools<br/>no network"]
-    ING --> CRTC["CRTC records"]
-    API -.-> LS["LangSmith"]
-```
+flowchart TB
+    subgraph browser["Browser"]
+        UI["Next.js web app<br/><i>chat · citations · coverage</i>"]
+    end
 
-A scheduler in the backend re-syncs active cases every six hours. Doctools is the isolated OCR and
-file-conversion container.
+    subgraph backend["Backend · FastAPI"]
+        direction LR
+        API["REST + streaming API"]
+        AGENT["AI agent<br/><i>LangChain · LangGraph</i>"]
+        ING["Ingestion pipeline"]
+        SCHED["Scheduler<br/><i>refresh every 6 h</i>"]
+        API --> AGENT
+        API --> ING
+        SCHED --> ING
+    end
+
+    subgraph services[" "]
+        direction LR
+        GEMINI["Google Gemini<br/><i>AI model</i>"]
+        DB[("Postgres + pgvector<br/><i>documents · vectors · chats</i>")]
+        DOC["OCR + file conversion<br/><i>isolated · no network</i>"]
+        CRTC["CRTC public records"]
+    end
+
+    LS["LangSmith<br/><i>traces · quality scores</i>"]
+
+    UI <--> API
+    AGENT --> GEMINI
+    AGENT --> DB
+    ING --> DB
+    ING --> DOC
+    ING --> CRTC
+    backend -.-> LS
+
+    classDef core fill:#EEF2FF,stroke:#6366F1,color:#1E1B4B
+    classDef ext fill:#F8FAFC,stroke:#94A3B8,color:#0F172A
+    classDef data fill:#ECFDF5,stroke:#10B981,color:#064E3B
+    classDef iso fill:#FFFBEB,stroke:#F59E0B,color:#78350F
+    class UI,API,AGENT,ING,SCHED core
+    class GEMINI,CRTC,LS ext
+    class DB data
+    class DOC iso
+    style browser fill:none,stroke:#CBD5E1,color:#64748B
+    style backend fill:none,stroke:#CBD5E1,color:#64748B
+    style services fill:none,stroke:none
+```
 
 ### How documents are ingested
 
-**Fetch** → **detect file type** → **parse** (sandboxed, OCR if scanned) → **chunk** (whole paragraphs) → **embed** (local model) → **store**
+```mermaid
+flowchart LR
+    F["Fetch<br/><i>polite, rate-limited</i>"] --> T["Detect file type<br/><i>from the bytes</i>"]
+    T --> P["Parse<br/><i>sandboxed · OCR if scanned</i>"]
+    P --> CH["Chunk<br/><i>whole paragraphs</i>"]
+    CH --> E["Embed<br/><i>local model</i>"]
+    E --> ST[("Store")]
+
+    classDef step fill:#EEF2FF,stroke:#6366F1,color:#1E1B4B
+    classDef data fill:#ECFDF5,stroke:#10B981,color:#064E3B
+    class F,T,P,CH,E step
+    class ST data
+```
 
 Each filing is downloaded and its real file type is checked. It is then parsed in a sandbox, with
 OCR for scanned pages, and split into chunks of whole paragraphs. Chunks keep the document's own
