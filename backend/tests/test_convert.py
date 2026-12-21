@@ -5,7 +5,6 @@ sandbox/validation code (timeout, single-output check, type check) with a stand-
 """
 
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -119,7 +118,6 @@ def test_stub_conversion_leaves_no_temp_files_behind(tmp_path, monkeypatch):
     assert after <= before
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job object kills the whole tree")
 def test_stub_conversion_timeout_kills_the_process_tree(tmp_path, monkeypatch):
     import time
 
