@@ -6,7 +6,7 @@
 It answers questions about a proceeding's public record, and every answer cites the exact
 paragraph it came from.**
 
-[Overview](#overview) · [How the AI works](#how-the-ai-works) · [Architecture](#architecture) ·
+[Overview](#overview) · [Tech stack](#tech-stack) · [How the AI works](#how-the-ai-works) · [Architecture](#architecture) ·
 [Security and reliability](#security-and-reliability) · [Running locally](#running-locally) ·
 [Status](#status-and-next-steps)
 
@@ -31,6 +31,21 @@ English.
 | **Honest about coverage** | The chat always shows how much of the record is readable (for example, *41 of 43 documents searchable*) and lists anything missing with the reason. Users can upload a missing file, and the app matches it to the right gap. |
 | **Always current** | Opening a case checks the CRTC for new filings, and active cases are refreshed every six hours. |
 | **Saved conversations** | Each chat is about one case. Chats can be reopened and searched later. |
+
+---
+
+## Tech stack
+
+| Layer | Technology |
+|---|---|
+| Frontend | Next.js 16, React 19, TypeScript, Tailwind CSS 4 |
+| API | FastAPI (async), server-sent events, SQLAlchemy 2, Alembic |
+| AI agent | LangChain `create_agent`, LangGraph with a Postgres checkpointer |
+| Model | Google Gemini Flash, with ordered fallback models |
+| Search | Postgres 16, pgvector (HNSW), full-text search (GIN), `bge-small-en-v1.5` embeddings |
+| Documents | PyMuPDF, Office/RTF/HTML parsers, Tesseract OCR, LibreOffice |
+| Observability | LangSmith traces, metadata and feedback |
+| Operations | Docker Compose, supercronic, GitHub Actions, Trivy |
 
 ---
 
@@ -260,21 +275,6 @@ PDF, Word, Excel, PowerPoint, RTF, HTML, plain text, images and ZIP archives.
   vulnerabilities with Trivy ([ci.yml](.github/workflows/ci.yml)).
 - **Documented decisions.** Design choices, security reviews and specs are recorded in
   [docs/](docs/decisions/).
-
----
-
-## Tech stack
-
-| Layer | Technology |
-|---|---|
-| Frontend | Next.js 16, React 19, TypeScript, Tailwind CSS 4 |
-| API | FastAPI (async), server-sent events, SQLAlchemy 2, Alembic |
-| AI agent | LangChain `create_agent`, LangGraph with a Postgres checkpointer |
-| Model | Google Gemini Flash, with ordered fallback models |
-| Search | Postgres 16, pgvector (HNSW), full-text search (GIN), `bge-small-en-v1.5` embeddings |
-| Documents | PyMuPDF, Office/RTF/HTML parsers, Tesseract OCR, LibreOffice |
-| Observability | LangSmith traces, metadata and feedback |
-| Operations | Docker Compose, supercronic, GitHub Actions, Trivy |
 
 ---
 
