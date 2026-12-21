@@ -59,7 +59,39 @@ in metadata). The root run's outputs also hold `sources`, the full citation regi
 in-process scheduler) checks each chatted-about case against the live CRTC record and re-syncs
 only the ones with something missing. Each run is traced as `scheduled_kb_refresh`.
 
+## Per-document outcomes (`ingest_document`)
+
+Every document a sync works on gets one `ingest_document` span under `sync_case_knowledge_base`
+(`app/ingest/trace.py`), posted once its outcome is stored. Inputs: title, filer, kind, URL,
+`previous_status`. Outputs: `status`, `reason_code`, `reason`, OCR pages/confidence, segments;
+for a ZIP, its members' status counts and the ones not embedded (with reason codes). No document
+text is sent. Turn it off with `KB_TRACE_DOCUMENTS=false`.
+
+| Tag | Meaning |
+|---|---|
+| `document` | every per-document span |
+| `doc_status:<status>` | `embedded`, `failed`, `skipped`, `blocked`, `pending` |
+| `reason:<code>` | why it is not embedded (`ocr_empty`, `fetch_blocked`, `unsupported_type`, ...) |
+| `changed` | status differs from before this sync (metadata `status_change`, e.g. `failed->embedded`) |
+| `members_incomplete` | a ZIP with at least one member not embedded |
+| `case:<notice>` | the case |
+
+`failed` documents are errored runs; blocked and skipped ones are not.
+
+Filters:
+
+* what the last cron run did, document by document: open a `scheduled_kb_refresh` trace
+* every failure: `and(has(tags, "document"), eq(error, true))`
+* one failure reason across all cases: `has(tags, "reason:ocr_empty")`
+* what changed (newly embedded, newly failed): `has(tags, "changed")`, group by metadata `status_change`
+* blocked by the CRTC: `has(tags, "doc_status:blocked")`
+
+The database stays the source of truth for the current state (`python -m app.cli report --details`);
+LangSmith shows what each run did and when.
+
 ## Volume
 
-Per-document download internals are deliberately not traced (the free tier is ~5k traces/month):
-one span per sync, one per listing, one per search.
+LangSmith counts traces (root runs); child spans don't add traces. A chat turn, a manual sync or a
+cron run is one trace. Per-document spans make a large first sync's trace bigger (one span per
+document, members listed inside their ZIP's span) but don't change the trace count. Download,
+parse and OCR internals within a document are still not traced.

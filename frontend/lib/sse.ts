@@ -1,4 +1,4 @@
-import { ApiError, type ChatEvent } from "@/lib/api";
+import { ApiError, redirectIfSignedOut, type ChatEvent } from "@/lib/api";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
@@ -17,6 +17,7 @@ export async function postSSE(
     signal,
   });
   if (!res.ok || !res.body) {
+    redirectIfSignedOut(res.status, path);
     const detail = await res.json().then((j) => j.detail).catch(() => res.statusText);
     throw new ApiError(res.status, typeof detail === "string" ? detail : res.statusText);
   }

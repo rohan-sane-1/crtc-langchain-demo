@@ -215,3 +215,33 @@ async def test_head_failure_leaves_the_archive_unsigned_but_listed(make_client, 
     site.routes[zip_url] = head_only_405
     listing = await list_record_documents(case(links=[(zip_url, "Z")]), make_client(site))
     assert listing.documents[0].signature is None and listing.signature_failures == 1
+
+
+# ----------------------------------------------------------------------------- suspect empty filings
+
+INTERVENTIONS = f"{APPS}/portail-portal/eng/listes-lists/interventions/21?f=2026-259&dt=i"
+
+
+async def test_empty_filings_with_an_interventions_page_are_flagged(make_client, site):
+    """A wrong `f=` key gets HTTP 200 and an empty list: indistinguishable from "no filings yet",
+    so it is reported rather than trusted."""
+    site.add_json(f"{LISTING}?f=2026-259&g=num", filings_payload([]))
+    listing = await list_record_documents(case(links=[(INTERVENTIONS, "Interventions")]), make_client(site))
+    assert listing.listing_ok and listing.suspect_empty_filings and listing.filings_count == 0
+    assert any("2026-259" in e and "no filings" in e for e in listing.source_errors)
+
+
+async def test_empty_filings_without_an_interventions_page_are_not_flagged(make_client, site):
+    site.add_json(f"{LISTING}?f=2026-259&g=num", filings_payload([]))
+    listing = await list_record_documents(
+        case(links=[("https://crtc.gc.ca/eng/archive/2026/lt1.htm", "Letter")]), make_client(site)
+    )
+    assert not listing.suspect_empty_filings and listing.source_errors == []
+
+
+async def test_filings_present_are_counted_and_not_flagged(make_client, site):
+    site.add_json(
+        f"{LISTING}?f=2026-259&g=num", filings_payload([filing_row(docs=[(5, "A.PDF", "1 KB"), (6, "B.PDF", "1 KB")])])
+    )
+    listing = await list_record_documents(case(links=[(INTERVENTIONS, "Interventions")]), make_client(site))
+    assert listing.filings_count == 2 and not listing.suspect_empty_filings

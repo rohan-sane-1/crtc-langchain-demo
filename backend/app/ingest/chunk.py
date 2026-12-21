@@ -1,45 +1,36 @@
-"""Text blocks -> numbered paragraphs -> paragraph-aware chunks.
+"""Segments -> chunks (paragraph-aligned), plus the legacy Blocks -> Paragraphs adapters.
 
-Citations depend on this module being right, so the rules are deliberately simple:
+Citations depend on this module being right, so the rules are deliberately simple.
 
-Numbering
-  * A block that starts with ``N.`` (``^\\d{1,4}\\.\\s``) starts paragraph N *only if N continues
-    the sequence* (previous + 1, tolerating a gap of up to 2 for dropped numbers). Anything
-    else that merely looks numbered ("2026. The..." mid-text, list items restarting at 1,
-    section numbers) is treated as a continuation of the current paragraph.
-  * A document is "source"-numbered when at least ``MIN_NUMBERED`` sequence-valid numbered
-    paragraphs were found (the sequence must start at 0..2) and they make up >=
-    ``MIN_NUMBERED_SHARE`` of all blocks. Otherwise every block becomes paragraph 1..N and numbering is "synthetic".
-  * In source-numbered documents, text before the first numbered paragraph is paragraph 0
-    (front matter) and unnumbered blocks (headings, page-break continuations) are appended to
-    the paragraph they follow. Paragraph numbers are therefore always the document's own.
+Numbering and cleaning live in ``segments.py``; this module only packs finished segments.
 
 Chunking
-  * Chunks are runs of WHOLE paragraphs, up to ``TARGET_TOKENS``. A single paragraph larger
-    than that still becomes one chunk, and is split only when longer than ``OVERSIZE_TOKENS``
-    (then at sentence boundaries; every piece keeps the same paragraph number).
-  * Every chunk records para_start/para_end (the document's numbers) and the page of its
-    first paragraph. In source-numbered documents each paragraph inside ``chunk.text`` starts
-    with its own ``N. `` so any paragraph can be recovered exactly; paragraphs are separated
-    by a blank line.
+  * One chunk per segment, except consecutive segments that are each shorter than
+    ``MERGE_BELOW_CHARS`` on the same page (and sheet/slide), which merge until about
+    ``TARGET_CHARS``. Labelled and unlabelled segments are never merged together.
+  * A segment longer than ``SPLIT_ABOVE_CHARS`` is split at sentence boundaries (words, then
+    characters, as a last resort); every piece keeps the segment's label, page and position.
+  * Every chunk records the document's own paragraph numbers in ``para_start``/``para_end`` when the
+    author numbered paragraphs, else the ordinal range. In source-numbered documents each paragraph
+    inside ``chunk.text`` starts with its own ``N. `` (sub-labels render as ``(a) ...`` after their
+    paragraph), so any paragraph can be recovered exactly; paragraphs are separated by a blank line.
+  * Page, page_end, labels, ordinals, page positions, sheet/rows, source (text/ocr/mixed) and mean
+    OCR confidence are carried so a citation can be rendered at read time (``cite.py``).
 
 Token counts are an estimate (len/4), so no tokenizer has to be loaded to chunk.
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from app.crtc.html import normalize_text
 
-TARGET_TOKENS = 350
-OVERSIZE_TOKENS = 800
-MIN_NUMBERED = 3
-MIN_NUMBERED_SHARE = 0.3
-MAX_NUMBER_GAP = 2
+TARGET_CHARS = 1500
+SPLIT_ABOVE_CHARS = 2000
+MERGE_BELOW_CHARS = 200
+TARGET_TOKENS = TARGET_CHARS // 4
+OVERSIZE_TOKENS = SPLIT_ABOVE_CHARS // 4
 
-_NUM_START = re.compile(r"^\s*(\d{1,4})\.\s+(\S.*)$", re.DOTALL)
-_NUM_ALONE = re.compile(r"^\s*(\d{1,4})\.\s*$")
-_PAGE_NOISE = re.compile(r"^\s*(?:page\s+)?\d{1,4}(?:\s*(?:of|/)\s*\d{1,4})?\s*$", re.IGNORECASE)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"“(])")
 
 
@@ -49,13 +40,24 @@ class Block:
 
     text: str
     page: int | None = None
+    page_end: int | None = None
+    y0: float | None = None  # PDF only: block top/bottom as a fraction of page height
+    y1: float | None = None
+    sheet: str | None = None  # spreadsheets: sheet name, 1-based sheet row
+    row: int | None = None
+    slide: bool = False  # True when ``page`` is a PPTX slide number
+    source: str = "text"  # "text" | "ocr"
+    ocr_confidence: float | None = None  # mean word confidence for this block (OCR only)
 
 
 @dataclass(frozen=True)
 class Paragraph:
+    """Legacy view of a segment: (number, text without label, page)."""
+
     number: int
     text: str  # no leading number
     page: int | None
+    segment: object | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -64,6 +66,18 @@ class ChunkOut:
     para_end: int
     page: int | None
     text: str
+    page_end: int | None = None
+    para_label_start: str | None = None
+    para_label_end: str | None = None
+    ordinal_start: int | None = None
+    ordinal_end: int | None = None
+    page_pos_start: int | None = None
+    page_pos_end: int | None = None
+    sheet: str | None = None
+    row_start: int | None = None
+    row_end: int | None = None
+    source: str = "text"  # text | ocr | mixed
+    ocr_confidence: float | None = None
 
 
 def estimate_tokens(text: str) -> int:
@@ -75,70 +89,32 @@ def clean_text(text: str) -> str:
     return " ".join(normalize_text(text).split())
 
 
-def _clean_blocks(blocks: list[Block]) -> list[Block]:
-    out: list[Block] = []
-    pending_number: str | None = None
-    for b in blocks:
-        t = clean_text(b.text)
-        if not t:
-            continue
-        if _NUM_ALONE.match(t):  # "12." alone in its own block: the number of the next block
-            pending_number = t.rstrip()
-            continue
-        if _PAGE_NOISE.match(t):  # bare page numbers / "Page 3 of 10"
-            continue
-        if pending_number:
-            t, pending_number = f"{pending_number} {t}", None
-        out.append(Block(t, b.page))
-    return out
+# ----------------------------------------------------------------------------- splitting
 
 
-def _accept(n: int, last: int | None) -> bool:
-    if last is None:
-        return n <= 2
-    return last < n <= last + 1 + MAX_NUMBER_GAP
+def _hard_split(sentence: str) -> list[str]:
+    """Split text with no sentence boundary on words, then on characters, into <= TARGET_CHARS."""
+    units: list[str] = []
+    cur: list[str] = []
+    size = 0
 
+    def push() -> None:
+        nonlocal cur, size
+        if cur:
+            units.append(" ".join(cur))
+        cur, size = [], 0
 
-def build_paragraphs(blocks: list[Block]) -> tuple[list[Paragraph], str]:
-    """Return (paragraphs, numbering) where numbering is "source" or "synthetic"."""
-    cleaned = _clean_blocks(blocks)
-    if not cleaned:
-        return [], "synthetic"
-
-    # Pass 1: how many blocks start a sequence-valid numbered paragraph?
-    last: int | None = None
-    accepted = 0
-    for b in cleaned:
-        m = _NUM_START.match(b.text)
-        if m and _accept(int(m.group(1)), last):
-            last, accepted = int(m.group(1)), accepted + 1
-    numbered = accepted >= MIN_NUMBERED and accepted / len(cleaned) >= MIN_NUMBERED_SHARE
-
-    if not numbered:
-        return [Paragraph(i, b.text, b.page) for i, b in enumerate(cleaned, 1)], "synthetic"
-
-    paras: list[Paragraph] = []
-    cur_n: int | None = None
-    cur_parts: list[str] = []
-    cur_page: int | None = None
-    last = None
-
-    def flush() -> None:
-        if cur_parts:
-            paras.append(Paragraph(cur_n if cur_n is not None else 0, " ".join(cur_parts), cur_page))
-
-    for b in cleaned:
-        m = _NUM_START.match(b.text)
-        if m and _accept(int(m.group(1)), last):
-            flush()
-            cur_n, last = int(m.group(1)), int(m.group(1))
-            cur_parts, cur_page = [m.group(2).strip()], b.page
-        else:
-            if not cur_parts:  # front matter before the first numbered paragraph
-                cur_n, cur_page = 0, b.page
-            cur_parts.append(b.text)
-    flush()
-    return paras, "source"
+    for word in sentence.split():
+        while len(word) > TARGET_CHARS:  # one enormous token (no spaces at all)
+            push()
+            units.append(word[:TARGET_CHARS])
+            word = word[TARGET_CHARS:]
+        if cur and size + len(word) + 1 > TARGET_CHARS:
+            push()
+        cur.append(word)
+        size += len(word) + 1
+    push()
+    return units
 
 
 def _split_oversize(text: str) -> list[str]:
@@ -154,11 +130,7 @@ def _split_oversize(text: str) -> list[str]:
         cur, cur_tok = [], 0
 
     for sentence in _SENTENCE_END.split(text):
-        units = [sentence]
-        if estimate_tokens(sentence) > TARGET_TOKENS:  # one enormous "sentence": split on words
-            words = sentence.split()
-            step = TARGET_TOKENS * 4 // 6  # ~ words that fit the target
-            units = [" ".join(words[i : i + step]) for i in range(0, len(words), step)]
+        units = _hard_split(sentence) if estimate_tokens(sentence) > TARGET_TOKENS else [sentence]
         for unit in units:
             t = estimate_tokens(unit)
             if cur and cur_tok + t > TARGET_TOKENS:
@@ -169,38 +141,132 @@ def _split_oversize(text: str) -> list[str]:
     return pieces
 
 
-def chunk_paragraphs(paragraphs: list[Paragraph], numbering: str) -> list[ChunkOut]:
-    chunks: list[ChunkOut] = []
-    cur: list[Paragraph] = []
-    cur_tok = 0
+# ----------------------------------------------------------------------------- chunking
 
-    def render(p: Paragraph, text: str | None = None) -> str:
-        body = text if text is not None else p.text
-        return f"{p.number}. {body}" if numbering == "source" else body
+
+def _render(seg, body: str, prev, labelled: bool, force_prefix: bool) -> str:
+    """Chunk text for one segment: ``N. body`` (labelled documents) or just the body."""
+    if not labelled or seg.para_num is None:
+        return body
+    n = seg.para_num
+    sub = seg.para_label[len(str(n)) :] if seg.para_label and "(" in seg.para_label else ""
+    if sub:
+        if not force_prefix and prev is not None and prev.para_num == n:
+            return f"{sub} {body}"
+        return f"{n}. {sub} {body}"
+    return f"{n}. {body}"
+
+
+def _chunk_from(group: list, texts: list[str]) -> ChunkOut:
+    first, last = group[0], group[-1]
+    if first.para_num is not None and last.para_num is not None:
+        p_start, p_end = first.para_num, last.para_num
+    else:
+        p_start, p_end = first.ordinal, last.ordinal
+    ends = [s.page_end or s.page for s in group if (s.page_end or s.page) is not None]
+    rows = [s.row for s in group if s.row is not None]
+    sources = {s.source for s in group}
+    ocr = [s.ocr_confidence for s in group if s.source != "text" and s.ocr_confidence is not None]
+    return ChunkOut(
+        para_start=p_start,
+        para_end=p_end,
+        page=first.page,
+        text="\n\n".join(texts),
+        page_end=max(ends) if ends and max(ends) != first.page else None,
+        para_label_start=first.para_label,
+        para_label_end=last.para_label,
+        ordinal_start=first.ordinal,
+        ordinal_end=last.ordinal,
+        page_pos_start=first.page_pos,
+        page_pos_end=last.page_pos,
+        sheet=first.sheet,
+        row_start=min(rows) if rows else None,
+        row_end=max(rows) if rows else None,
+        source=sources.pop() if len(sources) == 1 else "mixed",
+        ocr_confidence=sum(ocr) / len(ocr) if ocr else None,
+    )
+
+
+def _compatible(a, b) -> bool:
+    return (
+        a.page == b.page
+        and a.page_end == b.page_end
+        and a.sheet == b.sheet
+        and a.slide == b.slide
+        and (a.para_label is None) == (b.para_label is None)
+    )
+
+
+def chunk_segments(segments: list, numbering: str) -> list[ChunkOut]:
+    labelled = numbering == "source"
+    chunks: list[ChunkOut] = []
+    group: list = []
+    texts: list[str] = []
+    size = 0
 
     def flush() -> None:
-        nonlocal cur, cur_tok
-        if cur:
-            chunks.append(
-                ChunkOut(
-                    cur[0].number,
-                    cur[-1].number,
-                    cur[0].page,
-                    "\n\n".join(render(p) for p in cur),
-                )
-            )
-        cur, cur_tok = [], 0
+        nonlocal group, texts, size
+        if group:
+            chunks.append(_chunk_from(group, texts))
+        group, texts, size = [], [], 0
 
-    for p in paragraphs:
-        t = estimate_tokens(p.text)
-        if t > OVERSIZE_TOKENS:
+    for s in segments:
+        if len(s.text) > SPLIT_ABOVE_CHARS:
             flush()
-            for piece in _split_oversize(p.text):
-                chunks.append(ChunkOut(p.number, p.number, p.page, render(p, piece)))
+            for piece in _split_oversize(s.text):
+                chunks.append(_chunk_from([s], [_render(s, piece, None, labelled, True)]))
             continue
-        if cur and cur_tok + t > TARGET_TOKENS:
+        short = len(s.text) < MERGE_BELOW_CHARS
+        mergeable = (
+            group
+            and short
+            and all(len(g.text) < MERGE_BELOW_CHARS for g in group)
+            and _compatible(group[-1], s)
+            and size + len(s.text) + 4 <= TARGET_CHARS
+        )
+        if group and not mergeable:
             flush()
-        cur.append(p)
-        cur_tok += t
+        texts.append(_render(s, s.text, group[-1] if group else None, labelled, False))
+        group.append(s)
+        size += len(s.text) + 4
     flush()
     return chunks
+
+
+# ----------------------------------------------------------------------------- legacy adapters
+
+
+def build_paragraphs(blocks: list[Block]) -> tuple[list[Paragraph], str]:
+    """Return (paragraphs, numbering) where numbering is "source" or "synthetic".
+
+    Thin adapter over ``segments.build_segments``; kept so existing callers work."""
+    from app.ingest.segments import build_segments  # local: segments imports Block from here
+
+    segs, numbering = build_segments(blocks)
+    paras = [
+        Paragraph(s.para_num if s.para_num is not None else s.ordinal, s.text, s.page, s)
+        for s in segs
+    ]
+    return paras, numbering
+
+
+def chunk_paragraphs(paragraphs: list[Paragraph], numbering: str) -> list[ChunkOut]:
+    """Thin adapter over ``chunk_segments``."""
+    from app.ingest.segments import Segment
+
+    segs = []
+    for i, p in enumerate(paragraphs, 1):
+        if p.segment is not None:
+            segs.append(p.segment)
+        else:
+            labelled = numbering == "source"
+            segs.append(
+                Segment(
+                    text=p.text,
+                    page=p.page,
+                    ordinal=i,
+                    para_num=p.number if labelled else None,
+                    para_label=str(p.number) if labelled else None,
+                )
+            )
+    return chunk_segments(segs, numbering)

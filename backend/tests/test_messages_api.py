@@ -1,5 +1,6 @@
 """Chat message route with a fake agent (no LLM, no network): SSE shape, persistence, guards."""
 
+import asyncio
 import json
 import uuid
 from types import SimpleNamespace
@@ -142,3 +143,228 @@ async def test_rate_limit(env, monkeypatch):
     assert (await post(env, {"content": "1"})).status_code == 200
     again = await post(env, {"content": "2"})
     assert again.status_code == 429 and "retry-after" in again.headers
+
+
+class HangingAgent(FakeAgent):
+    """Starts a tool call, then never finishes until cancelled (a slow search)."""
+
+    def __init__(self, answers):
+        super().__init__(answers)
+        self.started = asyncio.Event()
+        self.hang = True
+
+    async def astream(self, payload, config=None, context=None, stream_mode=None):
+        if not self.hang:
+            async for item in super().astream(payload, config, context, stream_mode):
+                yield item
+            return
+        self.calls.append(payload["messages"][0]["content"])
+        call = {"name": "search_case_documents", "args": {}, "id": "t1"}
+        yield "updates", {"model": {"messages": [AIMessage("", tool_calls=[call])]}}
+        self.started.set()
+        await asyncio.sleep(3600)
+
+
+async def cancel(env, chat=None):
+    return await env.client.post(f"/chats/{(chat or env.chat).id}/turn/cancel", headers=ORIGIN)
+
+
+async def test_cancel_mid_tool_call_then_next_turn_succeeds(env):
+    agent = HangingAgent(["Fine [c1]."])
+    app.state.agent = agent
+    turn = asyncio.create_task(post(env, {"content": "slow one"}))
+    await asyncio.wait_for(agent.started.wait(), 5)
+    assert env.chat.id in msg_routes._active
+
+    r = await cancel(env)
+    assert r.status_code == 202
+    events = parse_sse((await asyncio.wait_for(turn, 5)).text)
+    assert [e for e, _ in events][-1] == "stopped"
+    stopped = events[-1][1]
+    assert stopped["answer"]["paragraphs"][0]["text"] == "Stopped."
+    assert env.chat.id not in msg_routes._active
+
+    hist = (await env.client.get(f"/chats/{env.chat.id}/messages")).json()
+    assert [(m["role"], m["content"]) for m in hist] == [("user", "slow one"), ("assistant", "Stopped.")]
+    assert hist[1]["run_id"] is None
+
+    agent.hang = False
+    nxt = await post(env, {"content": "again"})
+    assert nxt.status_code == 200 and parse_sse(nxt.text)[-1][0] == "final"
+
+
+async def test_cancel_is_owner_checked(env):
+    agent = HangingAgent([])
+    app.state.agent = agent
+    turn = asyncio.create_task(post(env, {"content": "slow"}))
+    await asyncio.wait_for(agent.started.wait(), 5)
+    env.current["user"] = env.bob
+    assert (await cancel(env)).status_code == 404
+    assert env.chat.id in msg_routes._active  # untouched
+    env.current["user"] = env.alice
+    assert (await cancel(env)).status_code == 202
+    await asyncio.wait_for(turn, 5)
+
+
+async def test_cancel_with_nothing_running_is_204(env):
+    r = await cancel(env)
+    assert r.status_code == 204
+    assert (await cancel(env)).status_code == 204  # idempotent
+
+
+async def test_busy_409_does_not_use_a_rate_limit_slot(env, monkeypatch):
+    monkeypatch.setattr(msg_routes, "chat_limiter", msg_routes.SlidingWindowLimiter(2, 600))
+    agent = HangingAgent(["ok [c1]."])
+    app.state.agent = agent
+    turn = asyncio.create_task(post(env, {"content": "slow"}))  # slot 1
+    await asyncio.wait_for(agent.started.wait(), 5)
+    for _ in range(3):
+        assert (await post(env, {"content": "queued"})).status_code == 409
+    assert (await cancel(env)).status_code == 202
+    await asyncio.wait_for(turn, 5)
+    agent.hang = False
+    assert (await post(env, {"content": "next"})).status_code == 200  # slot 2, still allowed
+
+
+async def _rows(env):
+    async with env.maker() as s:
+        rows = await s.scalars(select(ChatMessage).where(ChatMessage.role == "assistant"))
+        return [m.content for m in rows]
+
+
+def _slow_save(monkeypatch, delay=0.4):
+    entered = asyncio.Event()
+    orig = msg_routes._save_answer
+
+    async def slow(*a, **k):
+        entered.set()
+        await asyncio.sleep(delay)
+        return await orig(*a, **k)
+
+    monkeypatch.setattr(msg_routes, "_save_answer", slow)
+    return entered
+
+
+async def test_stream_closes_before_langsmith_feedback(env, monkeypatch):
+    import time
+
+    s = msg_routes.get_settings()
+    monkeypatch.setattr(s, "langsmith_tracing", True)
+    monkeypatch.setattr(s, "langsmith_api_key", "k")
+    finished = []
+
+    def slow_feedback(run_id, structured):
+        time.sleep(0.8)
+        finished.append(run_id)
+
+    monkeypatch.setattr(msg_routes, "_auto_feedback", slow_feedback)
+    app.state.agent = FakeAgent(["Fine [c1]."])
+    t0 = asyncio.get_running_loop().time()
+    r = await post(env, {"content": "q"})
+    elapsed = asyncio.get_running_loop().time() - t0
+    assert parse_sse(r.text)[-1][0] == "final"
+    assert elapsed < 0.6 and not finished  # stream ended while feedback still running
+    assert env.chat.id not in msg_routes._active
+    await asyncio.wait_for(asyncio.gather(*list(msg_routes._tasks)), 5)
+    assert len(finished) == 1  # it still ran, in the background
+
+
+async def test_concurrent_posts_run_exactly_one_turn(env):
+    agent = HangingAgent(["x [c1]."])
+    app.state.agent = agent
+    t1 = asyncio.create_task(post(env, {"content": "a"}))
+    t2 = asyncio.create_task(post(env, {"content": "b"}))
+    await asyncio.wait_for(agent.started.wait(), 5)
+    done, _ = await asyncio.wait({t1, t2}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+    assert [t.result().status_code for t in done] == [409]  # the loser, before any answer
+    assert (await cancel(env)).status_code == 202
+    await asyncio.wait_for(asyncio.gather(t1, t2), 5)
+    assert sorted(t.result().status_code for t in (t1, t2)) == [200, 409]
+    assert len(agent.calls) == 1
+    assert env.chat.id not in msg_routes._active
+
+
+async def test_rejected_post_releases_its_slot(env, monkeypatch):
+    monkeypatch.setattr(msg_routes, "chat_limiter", msg_routes.SlidingWindowLimiter(1, 600))
+    app.state.agent = FakeAgent(["A [c1]."])
+    assert (await post(env, {"content": "1"})).status_code == 200
+    assert (await post(env, {"content": "2"})).status_code == 429
+    assert env.chat.id not in msg_routes._active
+
+
+async def test_stop_during_answer_save_keeps_the_answer_only(env, monkeypatch):
+    entered = _slow_save(monkeypatch)
+    app.state.agent = FakeAgent(["Fine [c1]."])
+    turn = asyncio.create_task(post(env, {"content": "q"}))
+    await asyncio.wait_for(entered.wait(), 5)
+    # Stop through the API: the turn is past the agent phase, so it is not cancelled.
+    assert (await cancel(env)).status_code == 202
+    events = parse_sse((await asyncio.wait_for(turn, 5)).text)
+    assert events[-1][0] == "final"
+    assert await _rows(env) == ["Fine [c1]."]
+
+
+async def test_hard_cancel_during_answer_save_does_not_add_stopped(env, monkeypatch):
+    entered = _slow_save(monkeypatch)
+    app.state.agent = FakeAgent(["Fine [c1]."])
+    turn = asyncio.create_task(post(env, {"content": "q"}))
+    await asyncio.wait_for(entered.wait(), 5)
+    msg_routes._active[env.chat.id].task.cancel()  # e.g. shutdown, bypassing the API
+    events = parse_sse((await asyncio.wait_for(turn, 5)).text)
+    assert events[-1][0] == "final"
+    assert await _rows(env) == ["Fine [c1]."]
+
+
+async def test_second_cancel_during_stopped_save_still_saves_it(env, monkeypatch):
+    agent = HangingAgent([])
+    app.state.agent = agent
+    entered = _slow_save(monkeypatch)
+    turn = asyncio.create_task(post(env, {"content": "slow"}))
+    await asyncio.wait_for(agent.started.wait(), 5)
+    first = asyncio.create_task(cancel(env))
+    await asyncio.wait_for(entered.wait(), 5)  # now saving "Stopped."
+    task = msg_routes._active[env.chat.id].task
+    task.cancel()  # second, raw cancel
+    again = await asyncio.wait_for(cancel(env), 1)  # API: already stopping -> immediate 202
+    assert again.status_code == 202
+    events = parse_sse((await asyncio.wait_for(turn, 5)).text)
+    assert events[-1][0] == "stopped" and events[-1][1]["message_id"]
+    assert (await first).status_code == 202
+    assert await _rows(env) == ["Stopped."]
+
+
+async def test_cancel_releases_db_session_before_waiting(env, monkeypatch):
+    agent = HangingAgent([])
+    app.state.agent = agent
+    closed = []
+    orig_close = msg_routes.AsyncSession.close
+
+    async def spy(self):
+        t = msg_routes._active.get(env.chat.id)
+        if t is not None and t.task is not None:
+            closed.append(t.state)
+        return await orig_close(self)
+
+    monkeypatch.setattr(msg_routes.AsyncSession, "close", spy)
+    turn = asyncio.create_task(post(env, {"content": "slow"}))
+    await asyncio.wait_for(agent.started.wait(), 5)
+    assert (await cancel(env)).status_code == 202
+    await asyncio.wait_for(turn, 5)
+    assert "running" in closed  # closed before the turn was told to stop
+
+
+class SlowAgent(FakeAgent):
+    async def astream(self, payload, config=None, context=None, stream_mode=None):
+        yield "messages", (AIMessageChunk(content="partial"), {"langgraph_node": "model"})
+        await asyncio.sleep(3600)
+
+
+async def test_turn_deadline_saves_message_and_emits_error(env, monkeypatch):
+    monkeypatch.setattr(msg_routes.get_settings(), "chat_turn_deadline_s", 0.3)
+    app.state.agent = SlowAgent([])
+    r = await asyncio.wait_for(post(env, {"content": "q"}), 5)
+    events = parse_sse(r.text)
+    assert events[-1][0] == "error"
+    assert events[-1][1]["message"] == "This answer took too long and was stopped. Try again."
+    assert await _rows(env) == ["This answer took too long and was stopped. Try again."]
+    assert env.chat.id not in msg_routes._active

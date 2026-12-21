@@ -493,3 +493,69 @@ async def test_new_routes_require_login():
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         for path in ("/cases", "/cases/applicants?q=x", f"/cases/{uuid.uuid4()}"):
             assert (await c.get(path)).status_code == 401
+
+
+# --------------------------------------------------------------------------- portal links
+
+_PORTAL = "https://applications.crtc.gc.ca/portail-portal/eng/listes-lists/interventions/21"
+_ZIP = "https://applications.crtc.gc.ca/TransferToWeb/2026/0538/7/app.zip"
+
+
+def _case(notice, **kw):
+    from app.models import Case
+
+    return Case(notice_number=notice, title="t", status="open", **kw)
+
+
+def test_documents_page_url_consultation_and_application():
+    from app.crtc.cases import case_to_dict
+
+    d = case_to_dict(_case("2026-259"))
+    assert d["documents_page_url"] == f"{_PORTAL}?f=2026-259&dt=i"
+    assert d["related_zip_links"] == []
+    d = case_to_dict(_case("202605387"))
+    assert d["documents_page_url"] == f"{_PORTAL}?f=2026-0538-7&dt=i"
+
+
+def test_documents_page_url_uses_stored_interventions_link_and_quotes_key():
+    from app.crtc.cases import case_to_dict
+
+    link = {"url": f"{_PORTAL}?f=2025-0123-4&dt=i", "text": "Interventions"}
+    assert (
+        case_to_dict(_case("202501234", document_links=[link]))["documents_page_url"]
+        == f"{_PORTAL}?f=2025-0123-4&dt=i"
+    )
+    d = case_to_dict(_case("2026-259&x=1 y"))
+    assert d["documents_page_url"] == f"{_PORTAL}?f=2026-259%26x%3D1%20y&dt=i"
+
+
+def test_related_zip_links_filters_sanitises_and_dedupes():
+    from app.crtc.cases import case_to_dict
+
+    links = [
+        {"url": _ZIP, "text": "Application <b>ZIP</b>"},
+        {"url": "https://crtc.gc.ca/eng/archive/2026/2026-259.htm", "text": "Notice"},  # not a zip
+        {"url": "https://evil.example.com/x.zip", "text": "evil"},  # not allowlisted
+        {"url": "http://applications.crtc.gc.ca/TransferToWeb/a.zip", "text": "http"},  # not https
+        {"url": f"{_PORTAL}?f=2026-259&dt=i", "text": "Interventions"},
+    ]
+    d = case_to_dict(_case("202605387", source_url=_ZIP, document_links=links))
+    assert d["related_zip_links"] == [{"url": _ZIP, "text": "Notice 202605387"}]
+    d = case_to_dict(_case("202605387", document_links=links))
+    assert d["related_zip_links"] == [{"url": _ZIP, "text": "Application ZIP"}]
+
+
+def test_related_zip_links_empty_without_zips():
+    from app.crtc.cases import case_to_dict
+
+    d = case_to_dict(_case("2026-259", source_url="https://crtc.gc.ca/n.htm"))
+    assert d["related_zip_links"] == []
+
+
+async def test_route_case_includes_portal_fields(api):
+    one = (await api.get("/cases", params={"q": "R-100", "status": "all"})).json()["cases"][0]
+    assert one["documents_page_url"].startswith(_PORTAL + "?f=")
+    assert one["related_zip_links"] == []
+    got = (await api.get(f"/cases/{one['id']}")).json()
+    assert got["documents_page_url"] == one["documents_page_url"]
+    assert got["related_zip_links"] == []

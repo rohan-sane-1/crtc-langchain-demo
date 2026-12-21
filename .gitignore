@@ -27,3 +27,9 @@ Thumbs.db
 # Phase 3: downloaded originals and other local data
 backend/data/
 data/
+
+# scheduled refresh logs
+backend/logs/
+
+# latency probe output
+backend/scripts/out/

@@ -1,0 +1,4 @@
+# supercronic crontab (deploy-architecture.md section 3). Times are America/Toronto (TZ set on the service).
+# supercronic skips a run if the previous run of the same job is still going.
+0 */6 * * * /app/scripts/run-refresh.sh active
+0 3 * * 0 /app/scripts/run-refresh.sh all

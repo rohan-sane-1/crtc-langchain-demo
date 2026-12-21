@@ -9,13 +9,16 @@ from app.agent.context import CaseContext
 from app.db import SessionLocal
 from app.ingest import runner
 
+_STRIP = str.maketrans("", "", '"<>')
+
 
 def _wrap(cid: str, h: retrieval.Hit) -> str:
     body = h.text.replace("</source_text>", "")
     attrs = (
         f'id="{cid}" doc_id="{h.document_id}" title="{(h.doc_title or "").replace(chr(34), "")}" '
         f'filer="{(h.filer or "unknown").replace(chr(34), "")}" filed="{h.filed_date or "unknown"}" '
-        f'paragraphs="{h.para_start}-{h.para_end}" page="{h.page or ""}"'
+        f'paragraphs="{h.para_start}-{h.para_end}" page="{h.page or ""}" '
+        f'cite="{h.cite.translate(_STRIP)}"'
     )
     return f"<source_text {attrs}>\n{body}\n</source_text>"
 
@@ -77,5 +80,17 @@ async def get_paragraphs(
         page=got["page"],
         url=got["url"],
         text=got["text"],
+        page_end=got.get("page_end"),
+        para_label_start=got.get("para_label_start"),
+        para_label_end=got.get("para_label_end"),
+        ordinal_start=got.get("ordinal_start"),
+        ordinal_end=got.get("ordinal_end"),
+        page_pos_start=got.get("page_pos_start"),
+        page_pos_end=got.get("page_pos_end"),
+        sheet=got.get("sheet"),
+        row_start=got.get("row_start"),
+        row_end=got.get("row_end"),
+        source=got.get("source"),
+        cite=got.get("cite", ""),
     )
     return _wrap(ctx.register(hit), hit)

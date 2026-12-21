@@ -1,0 +1,19 @@
+# Secrets and local state never enter an image or the build context.
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+data/
+logs/
+*.log
+node_modules/
+.next/
+.git/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+Dockerfile*
+.dockerignore
+scripts/*.ps1

@@ -70,8 +70,8 @@ async def current_user(
 
 
 def check_origin(request: Request) -> None:
-    """CSRF defence for mutating routes (on top of SameSite=Lax): Origin must be our frontend."""
+    """CSRF defence for mutating routes (on top of SameSite=Lax): Origin must be one of our frontends."""
     if request.method in {"GET", "HEAD", "OPTIONS"}:
         return
-    if request.headers.get("origin") != get_settings().frontend_origin:
+    if request.headers.get("origin") not in get_settings().frontend_origin_list:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Bad origin")
