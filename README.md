@@ -1,7 +1,7 @@
 # CRTC Proceeding Analysis Copilot
 
-A full-stack RAG application that answers questions about Canadian telecom and broadcasting
-regulatory proceedings, citing the exact paragraph of every filing it uses.
+A web app that uses AI to answer questions about Canadian telecom and broadcasting regulatory
+proceedings. Every answer points to the exact paragraph of the filing it came from.
 
 The CRTC (Canada's telecom and broadcasting regulator) publishes thousands of public proceedings.
 Each one can hold dozens of filings in mixed formats: PDFs, scanned images, Word and Excel files,
@@ -64,20 +64,117 @@ back to the browser.
 5. embeds the chunks locally with `bge-small-en-v1.5`;
 6. upserts them in a single transaction.
 
-## Engineering highlights
+## How the AI works
 
-**Retrieval and agent**
-- **Hybrid retrieval.** pgvector cosine search and Postgres full-text search are merged with
-  reciprocal rank fusion ([retrieval.py](backend/app/agent/retrieval.py)).
-- **Citation validation.** A pure function parses each answer and rejects uncited paragraphs or
-  citation ids the tools never returned ([citations.py](backend/app/agent/citations.py)). The
-  result is logged to LangSmith as feedback.
-- **Model failover with a circuit breaker.** On a 503, a 429 or a slow first token, the agent
-  switches to the next Gemini model. The failing model is then skipped for a cooldown period
-  ([breaker.py](backend/app/agent/breaker.py)).
-- **Measured, then simplified.** The first version used `deepagents`. Tracing showed that its
-  extra tools and long prompt added LLM calls to every turn. It was replaced with a lean
-  `create_agent` plus custom middleware ([decision 005](docs/decisions/005-chat-latency.md)).
+The AI side is built with three tools from LangChain, a company that makes open-source software for
+AI apps:
+
+- **LangChain** connects an AI model to the tools and data it needs. Here, the model is Google
+  Gemini and the tools search the case documents.
+- **LangGraph** runs the AI one step at a time and saves each conversation. That is what lets a
+  user close a chat and pick it up again days later.
+- **LangSmith** is a monitoring service. It records every step the AI takes: each question, each
+  search, each answer, how long each one took, and whether the answer was good.
+
+### What happens when you ask a question
+
+1. **The app tells the AI what it can read.** Before the question, the app adds a short note such
+   as "43 documents on record, 41 searchable", so the AI knows when its answer may be incomplete.
+2. **The AI decides what to look up.** It doesn't answer from memory. It searches the case's
+   documents, often several times with different wording.
+3. **The search combines two methods.** One finds passages that *mean* the same thing even when
+   the words differ. The other finds *exact* words, such as a company name or a section number.
+   The results of both are merged into one ranked list.
+4. **Every passage gets a label.** Each paragraph the search returns is tagged `c1`, `c2`, `c3`,
+   and so on. The AI must end every paragraph of its answer with the labels it relied on.
+5. **The app checks the answer before showing it.** If a paragraph has no citation, or cites a
+   label that the search never returned, the AI is asked to fix the answer once. Answers that
+   still fail are shown with a warning.
+6. **The answer appears as it's written.** Clicking a citation opens the original paragraph next
+   to the chat.
+
+### Problems this solves
+
+| Problem | What was built |
+|---|---|
+| AI models can make things up. | The AI may only use passages it found, every paragraph must cite one, and an automatic checker rejects answers that break that rule. |
+| The AI could be steered toward another case's documents. | The app sets which case a chat is about. The AI has no way to change it, so its searches can only reach that case. |
+| A filing could hide instructions meant to trick the AI ("prompt injection"). | Document text is marked as untrusted material, not commands. The AI also has no tools that change data, browse the web or run programs. |
+| The free AI service is often overloaded or out of quota. | If a model errors, or hasn't started answering within a few seconds, the app switches to a backup model. The failing model is skipped for 3 minutes instead of being retried on every question. |
+| Long conversations get slower and cost more. | Search results from earlier questions are trimmed from what the AI re-reads. The full conversation is still saved. |
+| An answer cut off by Stop or a crash would break the chat. | Before the next question, the app repairs the half-finished step automatically. |
+| A user closes the tab mid-answer. | The answer finishes in the background, is saved, and is there when the chat is reopened. |
+
+### Measuring and improving it with LangSmith
+
+- **Every question is recorded.** LangSmith logs each search, model call and answer, how long each
+  one took, and which document passages the AI was shown. To protect privacy, a user is recorded
+  only by an anonymous code, never by name or email address.
+- **Quality is scored automatically.** Each answer is scored on whether all its citations passed
+  the check and how many sources it used. Users' thumbs up/down ratings are added as well.
+- **Document problems are visible.** Each document the app tries to read is logged with its
+  outcome and, if it failed, the reason, for example "scanned page with no readable text".
+- **The records changed the design.** Answers used to take about 40 seconds on a typical
+  question, and up to 95 seconds. The records showed that about 80% of that time went to waiting
+  on the overloaded AI service. They also showed the AI was making about 12 model calls per
+  question. The fixes were:
+  - Strict time limits on each call, instead of the AI library's slow hidden retries.
+  - Automatic switching to a backup model, described above.
+  - Trimming earlier search results from what the AI re-reads.
+  - Replacing the first agent framework, LangChain's Deep Agents, with a simpler setup. Deep Agents
+    gave the AI features it never used, and the records showed those features added model calls to
+    every question.
+
+  In a small follow-up test (6 answered questions), the AI made about 4 model calls per question
+  instead of 12. The speed hasn't been re-measured properly yet, because the AI service's free
+  daily quota ran out during testing.
+
+<details>
+<summary><b>Technical details for engineers</b></summary>
+
+- **Agent:** LangChain `create_agent` on the LangGraph runtime, with four tools and
+  `context_schema=CaseContext` ([build.py](backend/app/agent/build.py)). Tools read
+  `case_id` from `ToolRuntime[CaseContext]`, never from model arguments, and register each passage
+  in a per-turn citation registry ([context.py](backend/app/agent/context.py),
+  [tools/search.py](backend/app/agent/tools/search.py)). Passages are wrapped in
+  `<source_text id="cN" …>` delimiters, and any closing tag inside a filing is stripped.
+- **Retrieval:** pgvector cosine top-N plus Postgres full-text search, fused with reciprocal rank
+  fusion (k=60), always filtered by case ([retrieval.py](backend/app/agent/retrieval.py)).
+  Embeddings use a local `bge-small-en-v1.5`.
+- **Middleware:**
+  - `CooldownFallbackMiddleware` is a circuit breaker with a time-to-first-chunk watchdog. Unlike
+    LangChain's `ModelFallbackMiddleware`, it doesn't retry the overloaded primary model first
+    ([breaker.py](backend/app/agent/breaker.py)).
+  - `BoundedHistoryMiddleware` replaces tool results from earlier turns with a stub
+    ([history.py](backend/app/agent/history.py)).
+  - `PatchToolCallsMiddleware` answers tool calls left without a result after an interrupted turn,
+    which Gemini would otherwise reject ([patch_tool_calls.py](backend/app/agent/patch_tool_calls.py)).
+- **Memory:** a LangGraph Postgres checkpointer, with one `thread_id` per chat. It wraps the sync
+  `PostgresSaver` in threads, because psycopg's async API is fragile on Windows' event loop
+  ([checkpointer.py](backend/app/agent/checkpointer.py)).
+- **Citation check:** a pure function ([citations.py](backend/app/agent/citations.py)) and one
+  repair turn that feeds the validator's warnings back to the agent.
+- **Streaming:** `agent.astream(stream_mode=["messages","updates"])` runs in its own task, which
+  feeds an SSE queue. The route supports a real cancel endpoint, saves that can't be cancelled,
+  and per-turn deadlines ([messages.py](backend/app/routes/messages.py)).
+- **LangSmith tracing:**
+  - Each turn has a root `crtc_chat_turn` trace. Metadata `thread_id` groups the turns of a chat
+    into one thread. Other metadata: `user_hash`, `case_id`, `model` and `app_version`.
+  - `hybrid_search` is `@traceable(run_type="retriever")`.
+  - Root outputs include every retrieved passage (`sources`), so online evaluators can grade
+    groundedness.
+  - Feedback keys: `citation_valid`, `n_citations` and `user_score`.
+  - Each ingested document gets an `ingest_document` span tagged `doc_status:*`, `reason:*` and
+    `changed`.
+
+  See [docs/langsmith.md](docs/langsmith.md).
+- **Latency work:** the probe and LangSmith export scripts are in [backend/scripts/](backend/scripts/).
+  Results are in [latency-baseline.md](docs/engineering/latency-baseline.md) and
+  [decision 005](docs/decisions/005-chat-latency.md).
+
+</details>
+
+## Engineering highlights
 
 **Handling untrusted documents**
 - **Isolated `doctools` container.** Tesseract OCR and LibreOffice conversion run in a container
@@ -98,9 +195,6 @@ back to the browser.
 - **Auth.** Google Sign-In ID tokens are verified on the server, which then issues an HttpOnly
   session cookie. Mutating routes check the Origin header. Every query is filtered by the current
   user, and requests are rate-limited per user.
-- **Observability.** Every chat turn is one LangSmith trace, with nested spans for tools,
-  retrieval and ingestion. Traces carry hashed user ids, never email addresses, and record thumbs
-  up/down and citation-validity feedback ([docs/langsmith.md](docs/langsmith.md)).
 - **CI.** Each push to `main` and each pull request builds every image, runs the backend tests
   (700+) and the doctools tests against real Tesseract and LibreOffice, and runs a Trivy scan.
   The build fails on any fixable HIGH or CRITICAL CVE ([ci.yml](.github/workflows/ci.yml)).
