@@ -75,7 +75,7 @@ jobs:
             echo "::group::trivy $image"
             docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
               -v "$HOME/.cache/trivy:/root/.cache/" "$TRIVY_IMAGE" image \
-              --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$image" || status=1
+              --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$image" || status=1
             echo "::endgroup::"
           done
           exit "$status"

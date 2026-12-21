@@ -6,6 +6,17 @@ ARG UV_VERSION=0.9.30
 
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 
+# ---------------------------------------------------------------- supercronic: built from source
+# Container cron for the scheduler service (D4). Built here instead of downloading the release
+# binary so its Go stdlib can be patched without waiting on upstream: v0.2.52's binary is built with
+# Go 1.27.4, which Trivy flags (CVE-2026-97044/97048/97049/97050/97053, fixed in 1.27.5). go install
+# verifies the module source against the Go checksum database. Bump the Go image when Trivy flags a
+# Go stdlib CVE; return to the release binary once upstream ships one built with a patched Go.
+FROM golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS supercronic
+ARG SUPERCRONIC_VERSION=v0.2.52
+RUN CGO_ENABLED=0 GOBIN=/out go install -trimpath -ldflags="-s -w" \
+    github.com/aptible/supercronic@${SUPERCRONIC_VERSION}
+
 # ---------------------------------------------------------------- deps: runtime venv
 FROM ${PYTHON_IMAGE} AS deps
 COPY --from=uv /uv /uvx /bin/
@@ -23,10 +34,8 @@ RUN apt-get update && apt-get -y --no-install-recommends upgrade && rm -rf /var/
 # msgpack/urllib3/setuptools only trigger scanner findings.
 RUN rm -rf /usr/local/lib/python3.13/site-packages/pip* /usr/local/bin/pip*
 COPY --from=uv /uv /uvx /bin/
-# supercronic: container cron for the scheduler service (D4). Pinned; ADD verifies the checksum.
-ARG SUPERCRONIC_VERSION=v0.2.51
-ARG SUPERCRONIC_SHA256=cc232108374e8e2b537045f2d5eaa1229f619db314c3ba6a14d38b35dc0aa123
-ADD --checksum=sha256:${SUPERCRONIC_SHA256} --chmod=0755     https://github.com/aptible/supercronic/releases/download/${SUPERCRONIC_VERSION}/supercronic-linux-amd64     /usr/local/bin/supercronic
+# supercronic: container cron for the scheduler service (D4), built in the supercronic stage above.
+COPY --from=supercronic --chmod=0755 /out/supercronic /usr/local/bin/supercronic
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     UV_PROJECT_ENVIRONMENT=/app/.venv UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never \
