@@ -55,12 +55,13 @@ jobs:
       - name: backend-test
         run: docker compose --profile test run --rm backend-test uv run pytest -q
 
-      # Every [T]/[L] test must run for real here: any skip fails the job. tests/doctools holds the
-      # no-network and canary-ODT checks.
+      # Every [T]/[L] test must run for real here: any skip fails the job. Exclude the Windows-only
+      # Job object test on Linux. tests/doctools holds the no-network and canary-ODT checks.
       - name: doctools-test (real Tesseract and LibreOffice, tests/doctools canaries)
         run: |
           docker compose --profile test run --rm doctools-test \
-            uv run pytest -rs tests/test_parse_ocr.py tests/test_convert.py tests/test_tools.py \
+            uv run pytest -rs --deselect=tests/test_convert.py::test_stub_conversion_timeout_kills_the_process_tree \
+              tests/test_parse_ocr.py tests/test_convert.py tests/test_tools.py \
               tests/test_parse_formats.py tests/doctools | tee doctools-test.log
           if grep -Eq '[0-9]+ skipped' doctools-test.log; then
             echo "doctools tests were skipped; they must run for real" >&2
